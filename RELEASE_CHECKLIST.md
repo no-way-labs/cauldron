@@ -20,7 +20,7 @@ immutable: never move or reuse one.
 
 ## Before tagging
 
-- [ ] Install the Go version selected by `go.mod` (Go 1.26 or newer).
+- [ ] Install the Go version selected by `go.mod` (Go 1.26.11 or newer).
 - [ ] Review `CHANGELOG.md`, `README.md`, and `SECURITY.md` for the app's actual
   behavior and known limitations.
 - [ ] If the Go toolchain or runtime module versions changed, update

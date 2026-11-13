@@ -366,10 +366,105 @@ func TestBotAPIContractAndJSONEscaping(t *testing.T) {
 	client.ZeroKey()
 }
 
+func TestBotAPIRejectsUnsafeBrowserRequests(t *testing.T) {
+	api := &BotAPI{}
+	tests := []struct {
+		name      string
+		host      string
+		origin    string
+		fetchSite string
+		want      int
+	}{
+		{name: "local client", host: "127.0.0.1:9999", want: http.StatusOK},
+		{name: "local browser", host: "localhost:9999", origin: "http://localhost:9999", want: http.StatusOK},
+		{name: "cross-origin website", host: "127.0.0.1:9999", origin: "https://attacker.example", want: http.StatusForbidden},
+		{name: "DNS rebinding", host: "attacker.example:9999", want: http.StatusForbidden},
+		{name: "cross-site fetch metadata", host: "127.0.0.1:9999", fetchSite: "cross-site", want: http.StatusForbidden},
+		{name: "opaque origin", host: "127.0.0.1:9999", origin: "null", want: http.StatusForbidden},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			request := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:9999/health", nil)
+			request.Host = test.host
+			if test.origin != "" {
+				request.Header.Set("Origin", test.origin)
+			}
+			if test.fetchSite != "" {
+				request.Header.Set("Sec-Fetch-Site", test.fetchSite)
+			}
+			recorder := httptest.NewRecorder()
+			api.Handler().ServeHTTP(recorder, request)
+			if recorder.Code != test.want {
+				t.Fatalf("status = %d, want %d; body = %q", recorder.Code, test.want, recorder.Body.String())
+			}
+			if recorder.Header().Get("Cache-Control") != "no-store" {
+				t.Fatalf("Cache-Control = %q", recorder.Header().Get("Cache-Control"))
+			}
+		})
+	}
+}
+
+func TestConcurrentHandshakesAreBoundedAndRecover(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	key := testKey()
+	server, runServer := startTestServer(t, ctx, ServerConfig{
+		Nick: "host", HandshakeTimeout: 2 * time.Second,
+	}, &key)
+	idle := make([]net.Conn, 0, maxConcurrentHandshakes)
+	defer func() {
+		for _, connection := range idle {
+			_ = connection.Close()
+		}
+	}()
+	address := fmt.Sprintf("127.0.0.1:%d", server.Port())
+	for range maxConcurrentHandshakes {
+		connection, err := net.Dial("tcp", address)
+		if err != nil {
+			t.Fatal(err)
+		}
+		idle = append(idle, connection)
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for len(server.handshakeSlots) != maxConcurrentHandshakes && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if got := len(server.handshakeSlots); got != maxConcurrentHandshakes {
+		t.Fatalf("occupied handshake slots = %d, want %d", got, maxConcurrentHandshakes)
+	}
+	overflow, err := net.Dial("tcp", address)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer overflow.Close()
+	_ = overflow.SetReadDeadline(time.Now().Add(time.Second))
+	if _, err := overflow.Read(make([]byte, 1)); err != io.EOF {
+		t.Fatalf("over-limit handshake read error = %v, want EOF after rejection", err)
+	}
+	for _, connection := range idle {
+		_ = connection.Close()
+	}
+	idle = idle[:0]
+	deadline = time.Now().Add(2 * time.Second)
+	for len(server.handshakeSlots) != 0 && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if got := len(server.handshakeSlots); got != 0 {
+		t.Fatalf("handshake slots did not drain: %d", got)
+	}
+	events := make(chan Message, 8)
+	client, runClient := startTestClient(t, ctx, server, "after-flood", events, &key)
+	waitForPeers(t, client, []string{"host", "after-flood"})
+	cancel()
+	waitRun(t, runClient)
+	waitRun(t, runServer)
+	client.ZeroKey()
+}
+
 func TestBotPeersIsAlwaysJSONArray(t *testing.T) {
 	client := &Client{config: ClientConfig{Nick: "bot"}, buffer: NewMessageBuffer(1)}
 	api := &BotAPI{client: client}
-	request := httptest.NewRequest(http.MethodGet, "/peers", nil)
+	request := httptest.NewRequest(http.MethodGet, "http://127.0.0.1/peers", nil)
 	recorder := httptest.NewRecorder()
 	api.Handler().ServeHTTP(recorder, request)
 	if recorder.Code != http.StatusOK || recorder.Body.String() != "[]\n" {

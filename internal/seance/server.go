@@ -36,10 +36,13 @@ type peer struct {
 	rateWindowStart int64
 }
 
+const maxConcurrentHandshakes = 32
+
 type Server struct {
-	listener net.Listener
-	config   ServerConfig
-	key      secretbox.Key
+	listener       net.Listener
+	config         ServerConfig
+	key            secretbox.Key
+	handshakeSlots chan struct{}
 
 	mu      sync.Mutex
 	peers   []*peer
@@ -88,7 +91,10 @@ func NewServer(config ServerConfig, key *secretbox.Key) (*Server, error) {
 	if err != nil {
 		return nil, err
 	}
-	server := &Server{listener: listener, config: config, key: *key}
+	server := &Server{
+		listener: listener, config: config, key: *key,
+		handshakeSlots: make(chan struct{}, maxConcurrentHandshakes),
+	}
 	server.running.Store(true)
 	return server, nil
 }
@@ -131,6 +137,12 @@ func (server *Server) Run(ctx context.Context) error {
 			server.logf("Accept error: %v\n", err)
 			continue
 		}
+		select {
+		case server.handshakeSlots <- struct{}{}:
+		default:
+			_ = connection.Close()
+			continue
+		}
 		server.wg.Add(1)
 		go server.handleConnection(connection)
 	}
@@ -141,6 +153,12 @@ func (server *Server) Run(ctx context.Context) error {
 }
 
 func (server *Server) handleConnection(connection net.Conn) {
+	slotHeld := server.handshakeSlots != nil
+	defer func() {
+		if slotHeld {
+			<-server.handshakeSlots
+		}
+	}()
 	defer server.wg.Done()
 	defer connection.Close()
 	var admitted *peer
@@ -155,6 +173,10 @@ func (server *Server) handleConnection(connection net.Conn) {
 		}
 	}
 	join, plaintext, err := readEncrypted(connection, &server.key)
+	if slotHeld {
+		<-server.handshakeSlots
+		slotHeld = false
+	}
 	if err != nil {
 		return
 	}

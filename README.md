@@ -117,7 +117,7 @@ you want.
 
 ### From source
 
-Go 1.26 or newer is required.
+Go 1.26.11 or newer is required.
 
 ```bash
 git clone https://github.com/no-way-labs/cauldron.git
@@ -142,8 +142,8 @@ failure and continue in local-only mode. Joiners and mitt senders do not need
 - XChaCha20-Poly1305 authenticated encryption with random 192-bit nonces.
 - Argon2id password derivation using 64 MiB, three iterations, and four lanes.
 - Ed25519 identities and signatures for omen and covenant.
-- Loopback-only listeners, bounded frames/artifacts, handshake deadlines, and
-  participant/rate limits.
+- Loopback-only listeners, bounded frames/artifacts, handshake deadlines and
+  concurrency limits, plus participant/rate limits.
 - Strict offline artifact verification that rejects duplicate JSON keys and
   inconsistent counts, rosters, commitments, signatures, or tallies.
 - Best-effort clearing of sensitive byte slices. Go's runtime and garbage

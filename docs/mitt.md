@@ -61,7 +61,7 @@ sender/receiver cap is 1 GiB.
 
 ## Build and test
 
-From the repository root with Go 1.26 or newer:
+From the repository root with Go 1.26.11 or newer:
 
 ```bash
 go build -o ./bin/mitt ./cmd/mitt

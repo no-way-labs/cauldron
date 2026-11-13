@@ -50,12 +50,15 @@ type remoteMember struct {
 	hasSig     bool
 }
 
+const maxConcurrentHandshakes = 32
+
 type Server struct {
-	listener net.Listener
-	config   ServerConfig
-	key      secretbox.Key
-	identity *sigcrypto.KeyPair
-	session  sigcrypto.Hash
+	listener       net.Listener
+	config         ServerConfig
+	key            secretbox.Key
+	handshakeSlots chan struct{}
+	identity       *sigcrypto.KeyPair
+	session        sigcrypto.Hash
 
 	mu            sync.Mutex
 	phase         byte
@@ -122,6 +125,7 @@ func NewServer(config ServerConfig, key *secretbox.Key, identity *sigcrypto.KeyP
 	server := &Server{
 		listener: listener, config: config, key: *key, identity: identity,
 		phase: PhaseLobby, done: make(chan struct{}),
+		handshakeSlots: make(chan struct{}, maxConcurrentHandshakes),
 	}
 	if _, err := io.ReadFull(config.Random, server.session[:]); err != nil {
 		listener.Close()
@@ -193,12 +197,24 @@ func (server *Server) acceptLoop() {
 				return
 			}
 		}
+		select {
+		case server.handshakeSlots <- struct{}{}:
+		default:
+			_ = connection.Close()
+			continue
+		}
 		server.wg.Add(1)
 		go server.handleConnection(connection)
 	}
 }
 
 func (server *Server) handleConnection(connection net.Conn) {
+	slotHeld := server.handshakeSlots != nil
+	defer func() {
+		if slotHeld {
+			<-server.handshakeSlots
+		}
+	}()
 	defer server.wg.Done()
 	admitted := false
 	var member *remoteMember
@@ -212,6 +228,10 @@ func (server *Server) handleConnection(connection net.Conn) {
 		return
 	}
 	join, plaintext, err := readEncrypted(connection, &server.key)
+	if slotHeld {
+		<-server.handshakeSlots
+		slotHeld = false
+	}
 	if err != nil {
 		return
 	}

@@ -19,9 +19,10 @@ their limits so you can decide whether they fit your threat model.
   keys from an Argon2id-stretched identity passphrase. They use BLAKE2b-256 for
   commitments and roster hashes.
 - **Resource limits:** listeners cap frames, artifacts, participants, and
-  concurrent work; stalled handshakes and transfers have deadlines. These
-  controls reduce accidental exhaustion but are not a complete denial-of-service
-  defense.
+  concurrent work; seance/omen/covenant each admit at most 32 concurrent
+  unauthenticated handshakes, and stalled handshakes/transfers have deadlines.
+  These controls reduce accidental exhaustion but are not a complete
+  denial-of-service defense.
 - **Memory handling:** owned sensitive slices and keys are overwritten when
   practical. This is best effort only. Go may copy values in stacks, heap
   growth, library internals, or garbage-collector-managed memory, so Cauldron
@@ -86,8 +87,10 @@ The host can observe, omit, reorder, or selectively relay messages and can deny
 service. Nicknames are convenience labels, not identities.
 
 Bot mode retains at most 10,000 received events in process memory and exposes
-them on an unauthenticated HTTP API bound to loopback. Any local process able to
-connect to that port can read events, send messages, or disconnect the bot
+them on an unauthenticated HTTP API bound to loopback. The API rejects
+non-loopback Host headers and cross-site browser Origin/fetch metadata, and
+marks responses `Cache-Control: no-store`. Any local non-browser process able to
+connect to that port can still read events, send messages, or disconnect the bot
 client; loopback binding is not per-user authentication.
 
 ### Familiar

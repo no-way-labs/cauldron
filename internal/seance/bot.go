@@ -8,6 +8,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"sync"
@@ -54,8 +55,63 @@ func (api *BotAPI) Handler() http.Handler {
 	mux.HandleFunc("/health", api.handleHealth)
 	return http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
 		writer.Header().Set("X-Content-Type-Options", "nosniff")
+		writer.Header().Set("Cache-Control", "no-store")
+		if !allowedBotRequest(request) {
+			http.Error(writer, "Forbidden", http.StatusForbidden)
+			return
+		}
 		mux.ServeHTTP(writer, request)
 	})
+}
+
+// allowedBotRequest blocks browser cross-site requests and DNS-rebinding-style
+// Host headers. Requests without browser metadata (curl and local processes)
+// retain the existing loopback-only API behavior.
+func allowedBotRequest(request *http.Request) bool {
+	if !loopbackHTTPHost(request.Host) {
+		return false
+	}
+	origins := request.Header.Values("Origin")
+	if len(origins) > 1 {
+		return false
+	}
+	if len(origins) == 1 {
+		origin, err := url.Parse(origins[0])
+		if err != nil || (origin.Scheme != "http" && origin.Scheme != "https") ||
+			origin.Host == "" || origin.User != nil || origin.Path != "" ||
+			origin.RawQuery != "" || origin.Fragment != "" || !loopbackHTTPHost(origin.Host) {
+			return false
+		}
+	}
+	sites := request.Header.Values("Sec-Fetch-Site")
+	if len(sites) > 1 {
+		return false
+	}
+	if len(sites) == 1 {
+		switch sites[0] {
+		case "same-origin", "same-site", "none":
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+func loopbackHTTPHost(hostport string) bool {
+	host := hostport
+	if parsed, _, err := net.SplitHostPort(hostport); err == nil {
+		host = parsed
+	} else if strings.HasPrefix(hostport, "[") && strings.HasSuffix(hostport, "]") {
+		host = strings.TrimSuffix(strings.TrimPrefix(hostport, "["), "]")
+	} else if strings.Contains(hostport, ":") {
+		return false
+	}
+	host = strings.TrimSuffix(strings.ToLower(host), ".")
+	if host == "localhost" {
+		return true
+	}
+	address := net.ParseIP(host)
+	return address != nil && address.IsLoopback()
 }
 
 func (api *BotAPI) Run() error {

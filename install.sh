@@ -7,7 +7,7 @@ VERSION="${VERSION:-0.0.0-dev}"
 APPS=(mitt seance familiar omen covenant)
 
 if ! command -v go >/dev/null 2>&1; then
-    echo "Go 1.26 or newer is required." >&2
+    echo "Go 1.26.11 or newer is required." >&2
     exit 1
 fi
 
