@@ -2,9 +2,9 @@ Cauldron binaries are built with Go 1.26.11 and may incorporate code from:
 
   - The Go standard library
   - filippo.io/mldsa v1.0.0
-  - golang.org/x/crypto v0.54.0
-  - golang.org/x/term v0.45.0
-  - golang.org/x/sys v0.47.0
+  - golang.org/x/crypto v0.60.0
+  - golang.org/x/term v0.48.0
+  - golang.org/x/sys v0.50.0
 
 These components use the following license and patent grant.
 
