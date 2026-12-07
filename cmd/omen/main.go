@@ -171,7 +171,7 @@ func runHost(args []string) int {
 		return 1
 	}
 	if !found {
-		password, err = ident.Generate()
+		password, err = ident.GeneratePassword()
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "Fatal: password generation failed: %v\n", err)
 			return 1
@@ -203,8 +203,8 @@ func runHost(args []string) int {
 
 	printBanner(version)
 	printBallot(options.question, ballotOptions)
-	public := identity.Public()
-	fmt.Fprintf(os.Stderr, "\x1b[38;5;245mIdentity:\x1b[0m %x...\n", public[:4])
+	fp := sigcrypto.Fingerprint(identity.Public())
+	fmt.Fprintf(os.Stderr, "\x1b[38;5;245mIdentity:\x1b[0m %x...\n", fp[:8])
 	if options.rosterSet {
 		fmt.Fprintf(os.Stderr, "\x1b[38;5;245mRoster:\x1b[0m %s (%d eligible members; group metadata: %s)\n", options.roster, len(allowed), covenantGroup)
 	}
@@ -384,9 +384,9 @@ func runJoin(args []string) int {
 		return 1
 	}
 	printBanner(version)
-	public := identity.Public()
+	fp := sigcrypto.Fingerprint(identity.Public())
 	fmt.Fprintf(os.Stderr, "\x1b[38;5;245mConnected as:\x1b[0m %s\n", nick)
-	fmt.Fprintf(os.Stderr, "\x1b[38;5;245mIdentity:\x1b[0m %x...\n", public[:4])
+	fmt.Fprintf(os.Stderr, "\x1b[38;5;245mIdentity:\x1b[0m %x...\n", fp[:8])
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	input := bufio.NewReaderSize(os.Stdin, 256)
@@ -438,7 +438,8 @@ func runVerify(args []string) int {
 	fmt.Fprintf(os.Stderr, "\n\x1b[38;5;245mFile:\x1b[0m     %s\n", args[0])
 	fmt.Fprintf(os.Stderr, "\x1b[38;5;245mQuestion:\x1b[0m %s\n", result.Question)
 	fmt.Fprintf(os.Stderr, "\x1b[38;5;245mVoters:\x1b[0m   %d\n", result.VoterCount)
-	fmt.Fprintf(os.Stderr, "\x1b[38;5;245mHost key:\x1b[0m  %x\n\n", result.HostPublicKey)
+	hostFP := sigcrypto.Fingerprint(result.HostPublicKey)
+	fmt.Fprintf(os.Stderr, "\x1b[38;5;245mHost key (SHA-512):\x1b[0m %x\n\n", hostFP)
 	printCheck("Host signature", result.HostSignatureValid)
 	printCheck("Roster hash", result.RosterHashValid)
 	printCheck("Commitment signatures", result.CommitmentSignaturesValid)
@@ -457,10 +458,10 @@ func runVerify(args []string) int {
 		fmt.Fprintln(os.Stderr, "\n\x1b[38;5;196mVerification FAILED — artifact is tampered or inconsistent.\x1b[0m")
 		return 1
 	}
-	fmt.Fprintln(os.Stderr, "\n\x1b[38;5;82mArtifact is authentic and internally consistent.\x1b[0m")
+	fmt.Fprintln(os.Stderr, "\n\x1b[38;5;82mArtifact is authentic (ML-DSA-87 / SHA-512) and internally consistent.\x1b[0m")
 	fmt.Fprintln(os.Stderr, "\x1b[38;5;240mScope: the host signed this record and every recorded commitment has a roster signature.")
-	fmt.Fprintln(os.Stderr, "The host can relabel the v1 ballot when re-signing; the artifact does not prove --roster use")
-	fmt.Fprintln(os.Stderr, "or real-world voter eligibility. Reveal preimages also map directly back to roster slots, so v1")
+	fmt.Fprintln(os.Stderr, "The host can relabel the ballot when re-signing; the artifact does not prove --roster use")
+	fmt.Fprintln(os.Stderr, "or real-world voter eligibility. Reveal preimages also map directly back to roster slots, so v2")
 	fmt.Fprintln(os.Stderr, "does not provide ballot anonymity against anyone holding this artifact.\x1b[0m")
 	return 0
 }

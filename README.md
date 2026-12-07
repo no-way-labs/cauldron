@@ -67,8 +67,8 @@ covenant supplied its roster. See [SECURITY.md](SECURITY.md).
 
 ### covenant — membership signing ceremony
 
-Participants derive Ed25519 identities from passphrases and co-sign one
-canonical membership roster.
+Participants derive ML-DSA-87 post-quantum identities from passphrases and
+co-sign one canonical SHA-512 membership roster.
 
 ```bash
 covenant host "Engineering Team" --identity "my secret phrase" --output team.json
@@ -110,10 +110,17 @@ brew install mitt seance familiar omen covenant
 ### Prebuilt binaries
 
 Each [GitHub release](https://github.com/no-way-labs/cauldron/releases) contains
-macOS and Linux archives for arm64 (`aarch64`) and amd64 (`x86_64`), plus SHA-256
-sidecars. Archives also carry the project license and
-`THIRD_PARTY_NOTICES`. Releases are app-specific, so select the tag for the app
-you want.
+macOS and Linux archives for arm64 (`aarch64`) and amd64 (`x86_64`), plus
+**ML-DSA-87** detached signatures (`.mldsa87.sig`), **SHA-512** checksum
+sidecars (CNSA 2.0), and SHA-256 sidecars for Homebrew compatibility. Archives
+also carry the project license and `THIRD_PARTY_NOTICES`. Releases are
+app-specific, so select the tag for the app you want.
+
+Verify a downloaded archive with `pqsign`:
+
+```bash
+go run ./cmd/pqsign verify <archive>.tar.gz --pubkey RELEASE_KEY.mldsa87.pub
+```
 
 ### From source
 
@@ -137,15 +144,26 @@ public relay address. If it is missing or unavailable, the apps report the
 failure and continue in local-only mode. Joiners and mitt senders do not need
 `bore`.
 
-## Security summary
+## Security summary (v2 CNSA 2.0 Post-Quantum)
 
-- XChaCha20-Poly1305 authenticated encryption with random 192-bit nonces.
-- Argon2id password derivation using 64 MiB, three iterations, and four lanes.
-- Ed25519 identities and signatures for omen and covenant.
+- Ephemeral **ML-KEM-1024** (FIPS 203) PSK-authenticated key exchange with
+  **HKDF-SHA-512** directional session keys for forward secrecy on every
+  peer-to-peer connection.
+- **AES-256-GCM** authenticated encryption with RFC 8446 counter-XOR nonces and
+  AAD-authenticated envelope headers (`mitt` also encrypts filenames inside the
+  PQ session).
+- Argon2id password derivation (64 MiB, 3 iterations, 4 lanes) and ~89.7-bit
+  auto-generated room passwords.
+- **ML-DSA-87** (FIPS 204) post-quantum identities and signatures with domain
+  separation contexts and **SHA-512** hashes for `omen`, `covenant`, and release
+  signing (`cmd/pqsign`).
+- `familiar` enforces **TLS 1.3** with post-quantum ML-KEM hybrid key exchange
+  only (`SecP384r1MLKEM1024`, `X25519MLKEM768`, `SecP256r1MLKEM768`).
 - Loopback-only listeners, bounded frames/artifacts, handshake deadlines and
   concurrency limits, plus participant/rate limits.
-- Strict offline artifact verification that rejects duplicate JSON keys and
-  inconsistent counts, rosters, commitments, signatures, or tallies.
+- Strict offline artifact verification that rejects duplicate JSON keys,
+  legacy classical Ed25519 artifacts, and inconsistent counts, rosters,
+  commitments, signatures, or tallies.
 - Best-effort clearing of sensitive byte slices. Go's runtime and garbage
   collector make complete memory erasure impossible to guarantee.
 

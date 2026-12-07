@@ -14,6 +14,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/no-way-labs/cauldron/internal/frame"
+	"github.com/no-way-labs/cauldron/internal/pqsession"
 	"github.com/no-way-labs/cauldron/internal/secretbox"
 )
 
@@ -30,6 +31,7 @@ type ServerConfig struct {
 
 type peer struct {
 	connection      net.Conn
+	session         *pqsession.Session
 	nick            string
 	writeMu         sync.Mutex
 	messageCount    uint32
@@ -162,17 +164,26 @@ func (server *Server) handleConnection(connection net.Conn) {
 	defer server.wg.Done()
 	defer connection.Close()
 	var admitted *peer
+	var session *pqsession.Session
 	defer func() {
 		if admitted != nil {
 			server.removePeer(admitted)
 		}
+		if session != nil {
+			session.Zero()
+		}
 	}()
 	if server.config.HandshakeTimeout > 0 {
-		if err := connection.SetReadDeadline(time.Now().Add(server.config.HandshakeTimeout)); err != nil {
+		if err := connection.SetDeadline(time.Now().Add(server.config.HandshakeTimeout)); err != nil {
 			return
 		}
 	}
-	join, plaintext, err := readEncrypted(connection, &server.key)
+	var err error
+	session, err = pqsession.ServerHandshake(connection, &server.key, pqDomain)
+	if err != nil {
+		return
+	}
+	join, plaintext, err := readEncrypted(connection, session)
 	if slotHeld {
 		<-server.handshakeSlots
 		slotHeld = false
@@ -180,7 +191,6 @@ func (server *Server) handleConnection(connection net.Conn) {
 	if err != nil {
 		return
 	}
-	secretbox.Zero(join.Ciphertext)
 	defer secretbox.Zero(plaintext)
 	if join.Type != MessageJoin || len(plaintext) != len(Magic) || subtle.ConstantTimeCompare(plaintext, []byte(Magic)) != 1 {
 		return
@@ -200,10 +210,10 @@ func (server *Server) handleConnection(connection net.Conn) {
 		return
 	}
 	now := server.config.Now()
-	admitted = &peer{connection: connection, nick: resolved, rateWindowStart: now.Unix()}
+	admitted = &peer{connection: connection, session: session, nick: resolved, rateWindowStart: now.Unix()}
 	server.peers = append(server.peers, admitted)
 	server.mu.Unlock()
-	if err := connection.SetReadDeadline(time.Time{}); err != nil {
+	if err := connection.SetDeadline(time.Time{}); err != nil {
 		return
 	}
 	if err := server.sendNickList(admitted); err != nil {
@@ -213,36 +223,29 @@ func (server *Server) handleConnection(connection net.Conn) {
 	server.config.OnEvent(Message{Timestamp: uint64(now.Unix()), Sender: "system", Content: resolved + " joined", Type: "join"})
 
 	for server.running.Load() {
-		value, err := frame.Read(connection, ValidMessageType)
+		value, msgPlain, err := readEncrypted(connection, session)
 		if err != nil {
 			return
 		}
 		switch value.Type {
 		case MessageChat:
 			if !server.allowMessage(admitted) {
-				secretbox.Zero(value.Ciphertext)
+				secretbox.Zero(msgPlain)
 				continue
 			}
-			// Protocol v1 deliberately relays the original envelope byte-for-byte,
-			// including its unauthenticated sender and timestamp headers.
-			server.relay(value, admitted)
-			plaintext, openErr := secretbox.Open(&server.key, secretbox.Box{
-				Nonce: value.Nonce, Tag: value.Tag, Ciphertext: value.Ciphertext,
-			})
-			secretbox.Zero(value.Ciphertext)
-			if openErr != nil {
-				continue
-			}
+			// Re-encrypt per recipient using each peer's forward-secret
+			// ML-KEM-1024 session and the host-resolved authenticated sender.
+			ts := time.Unix(int64(value.Timestamp), 0)
+			server.broadcastMessage(MessageChat, admitted.nick, msgPlain, ts, admitted)
 			server.config.OnEvent(Message{
-				Timestamp: value.Timestamp, Sender: admitted.nick, Content: string(plaintext), Type: "msg",
+				Timestamp: value.Timestamp, Sender: admitted.nick, Content: string(msgPlain), Type: "msg",
 			})
-			secretbox.Zero(plaintext)
+			secretbox.Zero(msgPlain)
 		case MessageLeave:
-			secretbox.Zero(value.Ciphertext)
+			secretbox.Zero(msgPlain)
 			return
 		default:
-			// Known but client-inappropriate frame types are ignored for v1 parity.
-			secretbox.Zero(value.Ciphertext)
+			secretbox.Zero(msgPlain)
 		}
 	}
 }
@@ -251,76 +254,46 @@ func (server *Server) SendMessage(text string) error {
 	if len(text) == 0 {
 		return errors.New("seance: message cannot be empty")
 	}
-	value, err := encryptedFrame(&server.key, MessageChat, server.config.Nick, []byte(text), server.config.Now())
-	if err != nil {
-		return err
-	}
-	defer secretbox.Zero(value.Ciphertext)
-	// A peer may disappear between the snapshot and this write. The legacy host
-	// keeps the room alive and delivers to every remaining writable peer.
-	_ = server.broadcastFrame(value, nil)
-	server.config.OnEvent(Message{Timestamp: value.Timestamp, Sender: server.config.Nick, Content: text, Type: "msg"})
+	now := server.config.Now()
+	server.broadcastMessage(MessageChat, server.config.Nick, []byte(text), now, nil)
+	server.config.OnEvent(Message{Timestamp: uint64(now.Unix()), Sender: server.config.Nick, Content: text, Type: "msg"})
 	return nil
 }
 
-func (server *Server) relay(value frame.Frame, sender *peer) {
-	_ = server.broadcastFrame(value, sender)
-}
-
-func (server *Server) broadcastFrame(value frame.Frame, excluded *peer) error {
+func (server *Server) broadcastMessage(messageType byte, sender string, payload []byte, now time.Time, excluded *peer) {
 	server.mu.Lock()
 	snapshot := append([]*peer(nil), server.peers...)
 	server.mu.Unlock()
-	var first error
 	for _, recipient := range snapshot {
 		if recipient == excluded {
 			continue
 		}
-		err := server.writePeer(recipient, value)
-		if err != nil {
-			// A failed or timed-out writer must not leave its read goroutine and
-			// admission slot pinned indefinitely.
+		if err := server.sendPeer(recipient, messageType, sender, payload, now); err != nil {
 			_ = recipient.connection.Close()
-			if first == nil {
-				first = err
-			}
 		}
 	}
-	return first
 }
 
-func (server *Server) writePeer(recipient *peer, value frame.Frame) error {
+func (server *Server) sendPeer(recipient *peer, messageType byte, sender string, payload []byte, now time.Time) error {
 	recipient.writeMu.Lock()
 	defer recipient.writeMu.Unlock()
 	if server.config.WriteTimeout > 0 {
 		_ = recipient.connection.SetWriteDeadline(time.Now().Add(server.config.WriteTimeout))
 		defer recipient.connection.SetWriteDeadline(time.Time{})
 	}
-	if err := frame.Write(recipient.connection, value, ValidMessageType); err != nil {
-		return fmt.Errorf("seance: send frame: %w", err)
-	}
-	return nil
+	_, err := sendEncrypted(recipient.connection, nil, recipient.session, messageType, sender, payload, now)
+	return err
 }
 
 func (server *Server) broadcastAnnouncement(nick, suffix string) {
 	content := nick + suffix
-	value, err := encryptedFrame(&server.key, MessageAnnounce, "system", []byte(content), server.config.Now())
-	if err != nil {
-		return
-	}
-	defer secretbox.Zero(value.Ciphertext)
-	_ = server.broadcastFrame(value, nil)
+	server.broadcastMessage(MessageAnnounce, "system", []byte(content), server.config.Now(), nil)
 }
 
 func (server *Server) sendNickList(recipient *peer) error {
 	peers := server.Peers()
 	payload := strings.Join(peers, "\n") + "\n"
-	value, err := encryptedFrame(&server.key, MessageNickList, "system", []byte(payload), server.config.Now())
-	if err != nil {
-		return err
-	}
-	defer secretbox.Zero(value.Ciphertext)
-	return server.writePeer(recipient, value)
+	return server.sendPeer(recipient, MessageNickList, "system", []byte(payload), server.config.Now())
 }
 
 func (server *Server) allowMessage(candidate *peer) bool {

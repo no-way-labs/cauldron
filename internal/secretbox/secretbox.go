@@ -1,27 +1,29 @@
-// Package secretbox owns Cauldron's password KDF and detached-tag
-// XChaCha20-Poly1305 representation.
+// Package secretbox owns Cauldron's password KDF (Argon2id) and CNSA 2.0
+// detached-tag AES-256-GCM authenticated encryption primitives.
 package secretbox
 
 import (
+	"crypto/aes"
+	"crypto/cipher"
 	"crypto/rand"
 	"errors"
 	"fmt"
 	"io"
 
 	"golang.org/x/crypto/argon2"
-	"golang.org/x/crypto/chacha20poly1305"
 )
 
 const (
-	KeySize   = chacha20poly1305.KeySize
-	NonceSize = chacha20poly1305.NonceSizeX
-	TagSize   = 16
+	KeySize   = 32 // AES-256
+	NonceSize = 12 // Standard 96-bit GCM nonce
+	TagSize   = 16 // 128-bit GCM authentication tag
 
-	MittSalt       = "mitt-v1-salt-24!"
-	SeanceSalt     = "seance-v1-salt!!"
-	OmenSalt       = "omen-v1-salt---!"
-	CovenantSalt   = "covenant-v1-salt"
-	IdentityV2Salt = "covenant-id-v2!!"
+	// Protocol v2 domain-separated 16-byte KDF salts.
+	MittSalt       = "mitt-v2-pq-salt!"
+	SeanceSalt     = "seance-v2-pq-slt"
+	OmenSalt       = "omen-v2-pq-salt!"
+	CovenantSalt   = "covenant-v2-pq!!"
+	IdentityV3Salt = "covenant-id-v3!!"
 )
 
 const (
@@ -30,18 +32,19 @@ const (
 	argonThreads = uint8(4)
 )
 
-// Key is an Argon2id-derived symmetric key.
+// Key is a 256-bit symmetric key (derived via Argon2id or HKDF-SHA-512).
 type Key [KeySize]byte
 
-// Box is Cauldron's detached-tag representation. On the wire it is encoded as
-// Nonce, Tag, Ciphertext.
+// Box is Cauldron's detached-tag AES-256-GCM representation. On the wire it is
+// encoded as Nonce, Tag, Ciphertext.
 type Box struct {
 	Nonce      [NonceSize]byte
 	Tag        [TagSize]byte
 	Ciphertext []byte
 }
 
-// Derive applies the exact KDF used by the canonical Zig implementation.
+// Derive stretches a password or identity passphrase into a 256-bit key using
+// Argon2id with a 16-byte domain-separated salt.
 func Derive(password []byte, salt string) (Key, error) {
 	if len(salt) != 16 {
 		return Key{}, fmt.Errorf("secretbox: salt length %d, want 16", len(salt))
@@ -53,31 +56,51 @@ func Derive(password []byte, salt string) (Key, error) {
 	return key, nil
 }
 
-// Seal encrypts plaintext with a fresh nonce from crypto/rand.Reader.
+// Seal encrypts plaintext with a fresh random 96-bit nonce and empty AAD.
 func Seal(key *Key, plaintext []byte) (Box, error) {
-	return SealFrom(rand.Reader, key, plaintext)
+	return SealAAD(key, plaintext, nil)
+}
+
+// SealAAD encrypts plaintext and authenticates aad with a fresh random nonce.
+func SealAAD(key *Key, plaintext, aad []byte) (Box, error) {
+	return SealFromAAD(rand.Reader, key, plaintext, aad)
 }
 
 // SealFrom is Seal with an injectable entropy source for deterministic tests.
 func SealFrom(random io.Reader, key *Key, plaintext []byte) (Box, error) {
+	return SealFromAAD(random, key, plaintext, nil)
+}
+
+// SealFromAAD is SealAAD with an injectable entropy source.
+func SealFromAAD(random io.Reader, key *Key, plaintext, aad []byte) (Box, error) {
 	var nonce [NonceSize]byte
 	if _, err := io.ReadFull(random, nonce[:]); err != nil {
 		return Box{}, fmt.Errorf("secretbox: nonce: %w", err)
 	}
-	return SealWithNonce(key, plaintext, nonce)
+	return SealWithNonceAAD(key, plaintext, nonce, aad)
 }
 
-// SealWithNonce exists for compatibility vectors. Production callers should use
-// Seal so a nonce is never reused accidentally.
+// SealWithNonce encrypts with an explicit nonce and empty AAD. Callers must
+// guarantee nonce uniqueness per key (for example, via a counter or single-use key).
 func SealWithNonce(key *Key, plaintext []byte, nonce [NonceSize]byte) (Box, error) {
+	return SealWithNonceAAD(key, plaintext, nonce, nil)
+}
+
+// SealWithNonceAAD encrypts plaintext and authenticates aad with an explicit
+// 96-bit nonce using AES-256-GCM.
+func SealWithNonceAAD(key *Key, plaintext []byte, nonce [NonceSize]byte, aad []byte) (Box, error) {
 	if key == nil {
 		return Box{}, errors.New("secretbox: nil key")
 	}
-	aead, err := chacha20poly1305.NewX(key[:])
+	block, err := aes.NewCipher(key[:])
 	if err != nil {
-		return Box{}, fmt.Errorf("secretbox: initialize AEAD: %w", err)
+		return Box{}, fmt.Errorf("secretbox: initialize AES-256: %w", err)
 	}
-	sealed := aead.Seal(nil, nonce[:], plaintext, nil)
+	aead, err := cipher.NewGCM(block)
+	if err != nil {
+		return Box{}, fmt.Errorf("secretbox: initialize AES-256-GCM: %w", err)
+	}
+	sealed := aead.Seal(nil, nonce[:], plaintext, aad)
 	ctLen := len(sealed) - TagSize
 	box := Box{Nonce: nonce, Ciphertext: make([]byte, ctLen)}
 	copy(box.Ciphertext, sealed[:ctLen])
@@ -88,18 +111,27 @@ func SealWithNonce(key *Key, plaintext []byte, nonce [NonceSize]byte) (Box, erro
 
 // Open authenticates and decrypts a detached-tag box using empty AAD.
 func Open(key *Key, box Box) ([]byte, error) {
+	return OpenAAD(key, box, nil)
+}
+
+// OpenAAD authenticates and decrypts a detached-tag AES-256-GCM box with aad.
+func OpenAAD(key *Key, box Box, aad []byte) ([]byte, error) {
 	if key == nil {
 		return nil, errors.New("secretbox: nil key")
 	}
-	aead, err := chacha20poly1305.NewX(key[:])
+	block, err := aes.NewCipher(key[:])
 	if err != nil {
-		return nil, fmt.Errorf("secretbox: initialize AEAD: %w", err)
+		return nil, fmt.Errorf("secretbox: initialize AES-256: %w", err)
+	}
+	aead, err := cipher.NewGCM(block)
+	if err != nil {
+		return nil, fmt.Errorf("secretbox: initialize AES-256-GCM: %w", err)
 	}
 	attached := make([]byte, len(box.Ciphertext)+TagSize)
 	copy(attached, box.Ciphertext)
 	copy(attached[len(box.Ciphertext):], box.Tag[:])
 	defer Zero(attached)
-	plaintext, err := aead.Open(nil, box.Nonce[:], attached, nil)
+	plaintext, err := aead.Open(nil, box.Nonce[:], attached, aad)
 	if err != nil {
 		return nil, fmt.Errorf("secretbox: authenticate: %w", err)
 	}

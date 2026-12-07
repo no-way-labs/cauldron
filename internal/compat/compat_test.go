@@ -1,30 +1,33 @@
 package compat_test
 
 import (
-	"bufio"
-	"encoding/hex"
-	"os"
-	"path/filepath"
-	"strings"
+	"bytes"
 	"testing"
 
 	"github.com/no-way-labs/cauldron/internal/secretbox"
 	"github.com/no-way-labs/cauldron/internal/sigcrypto"
 )
 
-func TestCanonicalZigVectors(t *testing.T) {
-	vectors := loadVectors(t)
-	password := []byte("compat-password")
+func TestCNSA2V2DeterministicPrimitives(t *testing.T) {
+	password := []byte("compat-v2-password")
+	keys := make(map[string]secretbox.Key, 4)
 	for name, salt := range map[string]string{
-		"mitt_key": secretbox.MittSalt, "seance_key": secretbox.SeanceSalt,
-		"omen_key": secretbox.OmenSalt, "covenant_key": secretbox.CovenantSalt,
+		"mitt_key":     secretbox.MittSalt,
+		"seance_key":   secretbox.SeanceSalt,
+		"omen_key":     secretbox.OmenSalt,
+		"covenant_key": secretbox.CovenantSalt,
 	} {
 		key, err := secretbox.Derive(password, salt)
 		if err != nil {
 			t.Fatal(err)
 		}
-		expectHex(t, vectors, name, key[:])
-		secretbox.ZeroKey(&key)
+		defer secretbox.ZeroKey(&key)
+		for otherName, otherKey := range keys {
+			if key == otherKey {
+				t.Fatalf("domain separation failed between %s and %s", name, otherName)
+			}
+		}
+		keys[name] = key
 	}
 
 	alice, err := sigcrypto.DeriveIdentity([]byte("alice identity"))
@@ -32,28 +35,41 @@ func TestCanonicalZigVectors(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer alice.Zero()
+	aliceAgain, err := sigcrypto.DeriveIdentity([]byte("alice identity"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer aliceAgain.Zero()
+	if alice.Public() != aliceAgain.Public() {
+		t.Fatal("deterministic ML-DSA-87 identity derivation is not reproducible")
+	}
+
 	bob, err := sigcrypto.DeriveIdentity([]byte("bob identity"))
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer bob.Zero()
-	alicePublic, bobPublic := alice.Public(), bob.Public()
-	expectHex(t, vectors, "alice_public_key", alicePublic[:])
-	expectHex(t, vectors, "bob_public_key", bobPublic[:])
+	if alice.Public() == bob.Public() {
+		t.Fatal("distinct identity passphrases produced identical ML-DSA-87 keys")
+	}
 
-	mittKey, err := secretbox.Derive(password, secretbox.MittSalt)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer secretbox.ZeroKey(&mittKey)
+	mittKey := keys["mitt_key"]
 	var nonce [secretbox.NonceSize]byte
-	copy(nonce[:], mustDecode(t, vectors["nonce"]))
-	box, err := secretbox.SealWithNonce(&mittKey, []byte("cauldron compatibility"), nonce)
+	for i := range nonce {
+		nonce[i] = byte(i + 1)
+	}
+	aad := []byte("cauldron-v2-aad")
+	box, err := secretbox.SealWithNonceAAD(&mittKey, []byte("cauldron post-quantum"), nonce, aad)
 	if err != nil {
 		t.Fatal(err)
 	}
-	expectHex(t, vectors, "ciphertext", box.Ciphertext)
-	expectHex(t, vectors, "tag", box.Tag[:])
+	plain, err := secretbox.OpenAAD(&mittKey, box, aad)
+	if err != nil || !bytes.Equal(plain, []byte("cauldron post-quantum")) {
+		t.Fatalf("AES-256-GCM open = %q, %v", plain, err)
+	}
+	if _, err := secretbox.OpenAAD(&mittKey, box, []byte("wrong-aad")); err == nil {
+		t.Fatal("AES-256-GCM accepted mismatched AAD")
+	}
 
 	var blindA, blindB [32]byte
 	for i := range blindA {
@@ -62,89 +78,53 @@ func TestCanonicalZigVectors(t *testing.T) {
 	}
 	commitmentA := sigcrypto.MakeCommitment(1, blindA)
 	commitmentB := sigcrypto.MakeCommitment(0, blindB)
-	expectHex(t, vectors, "commitment_a", commitmentA[:])
-	expectHex(t, vectors, "commitment_b", commitmentB[:])
+	if commitmentA == commitmentB {
+		t.Fatal("distinct SHA-512 commitments collided")
+	}
 
 	rosterHash, err := sigcrypto.OmenRosterHash([]sigcrypto.OmenPeer{
-		{Slot: 0, Nick: "alice", PublicKey: alicePublic},
-		{Slot: 1, Nick: "bob", PublicKey: bobPublic},
+		{Slot: 0, Nick: "alice", PublicKey: alice.Public()},
+		{Slot: 1, Nick: "bob", PublicKey: bob.Public()},
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	expectHex(t, vectors, "omen_roster_hash", rosterHash[:])
-	signatureA, err := sigcrypto.SignOmenCommitment(&alice, rosterHash, commitmentA)
+
+	// Deterministic FIPS 204 ML-DSA-87 signatures must be reproducible and
+	// domain-separated across contexts.
+	var commitMsg [2 * sigcrypto.HashSize]byte
+	copy(commitMsg[:sigcrypto.HashSize], rosterHash[:])
+	copy(commitMsg[sigcrypto.HashSize:], commitmentA[:])
+	sig1, err := alice.SignDeterministicWithContext(commitMsg[:], sigcrypto.ContextOmenCommitment)
 	if err != nil {
 		t.Fatal(err)
 	}
-	signatureB, err := sigcrypto.SignOmenCommitment(&bob, rosterHash, commitmentB)
+	sig2, err := alice.SignDeterministicWithContext(commitMsg[:], sigcrypto.ContextOmenCommitment)
 	if err != nil {
 		t.Fatal(err)
 	}
-	expectHex(t, vectors, "commitment_signature_a", signatureA[:])
-	expectHex(t, vectors, "commitment_signature_b", signatureB[:])
-	commitSetHash := sigcrypto.OmenCommitSetHash([]sigcrypto.OmenCommitment{
-		{Slot: 0, Commitment: commitmentA, Signature: signatureA},
-		{Slot: 1, Commitment: commitmentB, Signature: signatureB},
-	})
-	expectHex(t, vectors, "commit_set_hash", commitSetHash[:])
+	if sig1 != sig2 {
+		t.Fatal("deterministic ML-DSA-87 signatures differed")
+	}
+	if !sigcrypto.VerifyOmenCommitment(alice.Public(), rosterHash, commitmentA, sig1) {
+		t.Fatal("valid ML-DSA-87 commitment signature rejected")
+	}
+	if sigcrypto.VerifyWithContext(alice.Public(), commitMsg[:], sig1, sigcrypto.ContextCovenantRoster) {
+		t.Fatal("ML-DSA-87 signature verified across mismatched FIPS 204 context")
+	}
 
 	covenantHash, _, err := sigcrypto.CovenantRosterHash([]sigcrypto.CovenantMember{
-		{Nick: "alice", PublicKey: alicePublic}, {Nick: "bob", PublicKey: bobPublic},
+		{Nick: "alice", PublicKey: alice.Public()},
+		{Nick: "bob", PublicKey: bob.Public()},
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	expectHex(t, vectors, "covenant_roster_hash", covenantHash[:])
-	covenantSignature, err := sigcrypto.SignCovenantRoster(&alice, covenantHash)
+	covenantSig, err := sigcrypto.SignCovenantRoster(&alice, covenantHash)
 	if err != nil {
 		t.Fatal(err)
 	}
-	expectHex(t, vectors, "covenant_signature_a", covenantSignature[:])
-}
-
-func loadVectors(t *testing.T) map[string]string {
-	t.Helper()
-	path := filepath.Join("..", "..", "testdata", "compat", "vectors.txt")
-	file, err := os.Open(path)
-	if err != nil {
-		t.Fatal(err)
+	if !sigcrypto.VerifyCovenantRoster(alice.Public(), covenantHash, covenantSig) {
+		t.Fatal("valid ML-DSA-87 covenant signature rejected")
 	}
-	defer file.Close()
-	result := make(map[string]string)
-	scanner := bufio.NewScanner(file)
-	for scanner.Scan() {
-		name, value, ok := strings.Cut(scanner.Text(), "=")
-		if !ok || name == "" || value == "" {
-			t.Fatalf("malformed vector line %q", scanner.Text())
-		}
-		if _, duplicate := result[name]; duplicate {
-			t.Fatalf("duplicate vector %q", name)
-		}
-		result[name] = value
-	}
-	if err := scanner.Err(); err != nil {
-		t.Fatal(err)
-	}
-	return result
-}
-
-func expectHex(t *testing.T, vectors map[string]string, name string, got []byte) {
-	t.Helper()
-	want, ok := vectors[name]
-	if !ok {
-		t.Fatalf("missing vector %q", name)
-	}
-	if encoded := hex.EncodeToString(got); encoded != want {
-		t.Fatalf("%s = %s, want %s", name, encoded, want)
-	}
-}
-
-func mustDecode(t *testing.T, value string) []byte {
-	t.Helper()
-	decoded, err := hex.DecodeString(value)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return decoded
 }

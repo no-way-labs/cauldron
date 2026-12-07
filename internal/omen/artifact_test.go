@@ -256,8 +256,8 @@ func resign(t *testing.T, data []byte, host *sigcrypto.KeyPair) []byte {
 		t.Fatal(err)
 	}
 	offset := members[len(members)-1].KeyOffset
-	hash := sigcrypto.Blake256(data[:offset])
-	signature, err := host.Sign(hash[:])
+	hash := sigcrypto.SHA512(data[:offset])
+	signature, err := sigcrypto.SignOmenArtifact(host, hash)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -139,7 +139,7 @@ func runHost(args []string) int {
 		return 1
 	}
 	if !found {
-		password, err = ident.Generate()
+		password, err = ident.GeneratePassword()
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "Fatal: password generation failed: %v\n", err)
 			return 1
@@ -170,8 +170,8 @@ func runHost(args []string) int {
 
 	printBanner(version)
 	fmt.Fprintf(os.Stderr, "\x1b[38;5;245mGroup:\x1b[0m    %s\n", options.groupName)
-	public := identity.Public()
-	fmt.Fprintf(os.Stderr, "\x1b[38;5;245mIdentity:\x1b[0m %x...\n", public[:4])
+	fp := sigcrypto.Fingerprint(identity.Public())
+	fmt.Fprintf(os.Stderr, "\x1b[38;5;245mIdentity:\x1b[0m %x...\n", fp[:8])
 	fmt.Fprintf(os.Stderr, "\x1b[38;5;245mPassword:\x1b[0m %s\n", password)
 	fmt.Fprintf(os.Stderr, "\x1b[38;5;245mNick:\x1b[0m %s\n", nick)
 	fmt.Fprintf(os.Stderr, "\x1b[38;5;245mLocal:\x1b[0m localhost:%d\n", server.Port())
@@ -337,8 +337,8 @@ func runJoin(args []string) int {
 		return 1
 	}
 	printBanner(version)
-	public := identity.Public()
-	fmt.Fprintf(os.Stderr, "\x1b[38;5;245mIdentity:\x1b[0m %x...\n", public[:4])
+	fp := sigcrypto.Fingerprint(identity.Public())
+	fmt.Fprintf(os.Stderr, "\x1b[38;5;245mIdentity:\x1b[0m %x...\n", fp[:8])
 	fmt.Fprintf(os.Stderr, "\x1b[38;5;245mNick:\x1b[0m %s\n", nick)
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
@@ -387,14 +387,15 @@ func runVerify(args []string) int {
 		if member.Valid {
 			mark = "\x1b[38;5;82m✓\x1b[0m"
 		}
-		fmt.Fprintf(os.Stderr, "  %s %s  \x1b[38;5;240m%x...\x1b[0m\n", mark, member.Nick, member.PublicKey[:4])
+		fp := sigcrypto.Fingerprint(member.PublicKey)
+		fmt.Fprintf(os.Stderr, "  %s %s  \x1b[38;5;240m%x...\x1b[0m\n", mark, member.Nick, fp[:8])
 	}
 	if !result.Valid {
 		fmt.Fprintln(os.Stderr, "\n\x1b[38;5;196mSome signatures INVALID.\x1b[0m")
 		return 1
 	}
-	fmt.Fprintln(os.Stderr, "\n\x1b[38;5;82mAll roster signatures valid.\x1b[0m")
-	fmt.Fprintln(os.Stderr, "\x1b[38;5;240mGroup, timestamp, session id, and version are not signed in covenant v1.\x1b[0m")
+	fmt.Fprintln(os.Stderr, "\n\x1b[38;5;82mAll roster signatures valid (ML-DSA-87 / SHA-512).\x1b[0m")
+	fmt.Fprintln(os.Stderr, "\x1b[38;5;240mGroup, timestamp, session id, and version are not signed in covenant v2.\x1b[0m")
 	return 0
 }
 
@@ -415,7 +416,8 @@ func runMembers(args []string) int {
 	}
 	fmt.Fprintf(os.Stderr, "\n\x1b[38;5;45m%s\x1b[0m  (%d members)\n\n", result.GroupName, result.MemberCount)
 	for _, member := range result.Members {
-		fmt.Fprintf(os.Stderr, "  %s  \x1b[38;5;240m%x\x1b[0m\n", member.Nick, member.PublicKey)
+		fp := sigcrypto.Fingerprint(member.PublicKey)
+		fmt.Fprintf(os.Stderr, "  %s  sha512:%x\n", member.Nick, fp)
 	}
 	fmt.Fprintln(os.Stderr)
 	return 0
@@ -455,7 +457,7 @@ func readArtifact(path string) ([]byte, error) {
 		return nil, err
 	}
 	if len(data) > covenantapp.MaxArtifactBytes {
-		return nil, errors.New("artifact exceeds 1 MiB")
+		return nil, errors.New("artifact exceeds 8 MiB")
 	}
 	return data, nil
 }

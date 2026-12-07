@@ -112,7 +112,7 @@ func TestCovenantGoBinariesSealAndVerify(t *testing.T) {
 	assertEqualFiles(t, hostArtifact, memberArtifact)
 	assertArtifactVersion(t, hostArtifact, "covenant_version")
 	output := runCommand(t, 0, binary, "verify", hostArtifact)
-	if !strings.Contains(output, "All roster signatures valid") || !strings.Contains(output, "not signed in covenant v1") {
+	if !strings.Contains(output, "All roster signatures valid") || !strings.Contains(output, "not signed in covenant v2") {
 		t.Fatalf("covenant verify output omitted scope:\n%s", output)
 	}
 	if output = runCommand(t, 0, binary, "members", hostArtifact); !strings.Contains(output, "Integration Team") {
@@ -149,7 +149,7 @@ func TestOmenGoBinariesVoteAndVerify(t *testing.T) {
 	assertEqualFiles(t, hostArtifact, voterArtifact)
 	assertArtifactVersion(t, hostArtifact, "omen_version")
 	output := runCommand(t, 0, binary, "verify", hostArtifact)
-	if !strings.Contains(output, "authentic and internally consistent") || !strings.Contains(output, "does not provide ballot anonymity") {
+	if !strings.Contains(output, "ML-DSA-87 / SHA-512") || !strings.Contains(output, "internally consistent") || !strings.Contains(output, "does not provide ballot anonymity") {
 		t.Fatalf("omen verify output omitted integrity/privacy scope:\n%s", output)
 	}
 }

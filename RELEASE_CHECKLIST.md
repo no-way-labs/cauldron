@@ -2,8 +2,9 @@
 
 Pushing an app tag runs `.github/workflows/release.yml`, which validates the
 tag, injects its bare semantic version into the binary, builds four static
-archives, publishes SHA-256 sidecars, and updates the corresponding formula in
-[`homebrew-cauldron`](https://github.com/no-way-labs/homebrew-cauldron).
+archives, signs them with **ML-DSA-87** (`cmd/pqsign`), publishes SHA-512
+(CNSA 2.0) and SHA-256 (Homebrew) sidecars, and updates the corresponding
+formula in [`homebrew-cauldron`](https://github.com/no-way-labs/homebrew-cauldron).
 
 ## Tag conventions
 
@@ -61,6 +62,10 @@ immutable: never move or reuse one.
 - [ ] Before a seance tag, exercise the interactive editor on macOS Terminal
   and a Linux terminal: arrows, Home/End, Delete/Backspace, Ctrl+U/A/E, Ctrl+C,
   resize/redraw, and terminal restoration after exit.
+- [ ] Confirm the `CAULDRON_RELEASE_MLDSA87_SEED` repository secret is
+  configured for ML-DSA-87 release signing (generate once with
+  `go run ./cmd/pqsign keygen --pub-out RELEASE_KEY.mldsa87.pub` and publish
+  the public key).
 - [ ] Confirm CI is green on `main` and the working tree contains the intended
   changes only.
 
@@ -74,7 +79,8 @@ immutable: never move or reuse one.
   ```
 
 - [ ] Confirm the release workflow selected the correct app and bare version.
-- [ ] Confirm exactly four archives and four sidecars were uploaded, preserving
+- [ ] Confirm exactly four archives, four `.mldsa87.sig` signatures, four
+  `.sha512` sidecars, and four `.sha256` sidecars were uploaded, preserving
   these spellings:
 
   ```text
@@ -87,7 +93,8 @@ immutable: never move or reuse one.
 - [ ] Inspect an archive and confirm it contains the app binary, `LICENSE`, and
   `THIRD_PARTY_NOTICES`.
 
-- [ ] Confirm the release notes contain the same SHA-256 values as the sidecars.
+- [ ] Confirm the release notes contain the same SHA-512 and SHA-256 values as
+  the sidecars.
 - [ ] Confirm the matching Homebrew formula's version, URLs, all four hashes,
   and MIT license metadata were updated and pushed. For Omen, also
   confirm its description no longer claims anonymous voting.
@@ -98,7 +105,9 @@ state.
 
 ## Post-release verification
 
-- [ ] Download one archive independently and verify its checksum.
+- [ ] Download one archive independently and verify its ML-DSA-87 signature
+  (`go run ./cmd/pqsign verify <archive>.tar.gz --pubkey RELEASE_KEY.mldsa87.pub`) and SHA-512
+  checksum.
 - [ ] Run `<app> --version` and a representative local-only flow.
 - [ ] Test the formula:
 

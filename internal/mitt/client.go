@@ -13,10 +13,14 @@ import (
 	"path/filepath"
 	"time"
 
+	"github.com/no-way-labs/cauldron/internal/pqsession"
 	"github.com/no-way-labs/cauldron/internal/secretbox"
 )
 
-const MaxPayloadBytes = uint64(1 << 30)
+const (
+	MaxPayloadBytes = uint64(1 << 30)
+	pqDomain        = "mitt-v2"
+)
 
 var ErrTimeout = errors.New("mitt: transfer timed out")
 
@@ -45,7 +49,8 @@ type payloadData struct {
 	data     []byte
 }
 
-// Send performs the single-request mitt transfer and waits for its one-byte ack.
+// Send performs the post-quantum ML-KEM-1024 handshake, sends encrypted
+// metadata and AAD-bound payload, and verifies the authenticated ack.
 func Send(ctx context.Context, address string, payload Payload, key *secretbox.Key, timeout time.Duration) error {
 	if timeout < 0 {
 		return errors.New("mitt: timeout cannot be negative")
@@ -58,11 +63,6 @@ func Send(ctx context.Context, address string, payload Payload, key *secretbox.K
 	if len(loaded.filename) == 0 || len(loaded.filename) > 65535 {
 		return errors.New("Filename too long")
 	}
-	box, err := secretbox.Seal(key, loaded.data)
-	if err != nil {
-		return fmt.Errorf("encrypt payload: %w", err)
-	}
-	defer secretbox.Zero(box.Ciphertext)
 
 	dialer := net.Dialer{Timeout: timeout}
 	connection, err := dialer.DialContext(ctx, "tcp", address)
@@ -79,28 +79,85 @@ func Send(ctx context.Context, address string, payload Payload, key *secretbox.K
 		}
 	}
 
-	var header [2]byte
-	binary.BigEndian.PutUint16(header[:], uint16(len(loaded.filename)))
+	session, err := pqsession.ClientHandshake(connection, key, pqDomain)
+	if err != nil {
+		if isTimeout(err) {
+			return ErrTimeout
+		}
+		return fmt.Errorf("handshake failed: %w", err)
+	}
+	defer session.Zero()
+
+	metaPlain := encodeMetadata(loaded.filename, uint64(len(loaded.data)))
+	metaBox, err := session.Seal(metaPlain, []byte("mitt-v2-meta"))
+	secretbox.Zero(metaPlain)
+	if err != nil {
+		return fmt.Errorf("encrypt metadata: %w", err)
+	}
+	defer secretbox.Zero(metaBox.Ciphertext)
+
+	var metaLen [4]byte
+	binary.BigEndian.PutUint32(metaLen[:], uint32(len(metaBox.Ciphertext)))
+
+	dataAAD := mittDataAAD(loaded.filename, uint64(len(loaded.data)))
+	dataBox, err := session.Seal(loaded.data, dataAAD)
+	if err != nil {
+		return fmt.Errorf("encrypt payload: %w", err)
+	}
+	defer secretbox.Zero(dataBox.Ciphertext)
+
 	if err := writeParts(connection,
-		header[:], []byte(loaded.filename), uint64Bytes(uint64(len(box.Ciphertext))),
-		box.Nonce[:], box.Tag[:], box.Ciphertext,
+		metaLen[:], metaBox.Nonce[:], metaBox.Tag[:], metaBox.Ciphertext,
+		dataBox.Nonce[:], dataBox.Tag[:], dataBox.Ciphertext,
 	); err != nil {
 		if isTimeout(err) {
 			return ErrTimeout
 		}
 		return fmt.Errorf("send payload: %w", err)
 	}
-	var ack [1]byte
-	if _, err := io.ReadFull(connection, ack[:]); err != nil {
+
+	var ackBox secretbox.Box
+	ackBox.Ciphertext = make([]byte, 1)
+	if _, err := io.ReadFull(connection, ackBox.Nonce[:]); err != nil {
 		if isTimeout(err) {
 			return ErrTimeout
 		}
 		return errors.New("No acknowledgment from server")
 	}
-	if ack[0] != 0 {
+	if _, err := io.ReadFull(connection, ackBox.Tag[:]); err != nil {
+		if isTimeout(err) {
+			return ErrTimeout
+		}
+		return errors.New("No acknowledgment from server")
+	}
+	if _, err := io.ReadFull(connection, ackBox.Ciphertext); err != nil {
+		if isTimeout(err) {
+			return ErrTimeout
+		}
+		return errors.New("No acknowledgment from server")
+	}
+	ack, err := session.Open(ackBox, []byte("mitt-v2-ack"))
+	if err != nil || len(ack) != 1 || ack[0] != 0 {
 		return errors.New("Server rejected transfer")
 	}
 	return nil
+}
+
+func encodeMetadata(filename string, size uint64) []byte {
+	out := make([]byte, 0, 2+len(filename)+8)
+	out = binary.BigEndian.AppendUint16(out, uint16(len(filename)))
+	out = append(out, filename...)
+	out = binary.BigEndian.AppendUint64(out, size)
+	return out
+}
+
+func mittDataAAD(filename string, size uint64) []byte {
+	aad := make([]byte, 0, len("mitt-v2-data:")+2+len(filename)+8)
+	aad = append(aad, "mitt-v2-data:"...)
+	aad = binary.BigEndian.AppendUint16(aad, uint16(len(filename)))
+	aad = append(aad, filename...)
+	aad = binary.BigEndian.AppendUint64(aad, size)
+	return aad
 }
 
 func loadPayload(payload Payload) (payloadData, error) {
@@ -145,12 +202,6 @@ func readPayload(reader io.Reader) ([]byte, error) {
 		return nil, fmt.Errorf("payload exceeds %d bytes", MaxPayloadBytes)
 	}
 	return data, nil
-}
-
-func uint64Bytes(value uint64) []byte {
-	var encoded [8]byte
-	binary.BigEndian.PutUint64(encoded[:], value)
-	return encoded[:]
 }
 
 func writeParts(writer io.Writer, parts ...[]byte) error {

@@ -2,6 +2,37 @@
 
 Notable changes to all Cauldron applications are recorded here.
 
+## Unreleased — v2 Post-Quantum Cryptography (CNSA 2.0 / NSA PP-26-4956)
+
+### Breaking changes
+
+- Migrated all peer-to-peer wire protocols (`mitt`, `seance`, `omen`, `covenant`)
+  and signed artifacts (`omen`, `covenant`) to v2 post-quantum cryptography;
+  v2 clients/servers do not interoperate with legacy v1 classical builds, and
+  v2 verifiers strictly reject legacy Ed25519 artifacts.
+
+### Security & Cryptography
+
+- Replaced Ed25519 + BLAKE2b-256 with **ML-DSA-87** (NIST FIPS 204, via
+  `filippo.io/mldsa`) with domain-separated FIPS 204 contexts and **SHA-512**
+  (FIPS 180-4) in `internal/sigcrypto`, `omen`, and `covenant`.
+- Added ephemeral PSK-authenticated **ML-KEM-1024** (NIST FIPS 203, Go stdlib
+  `crypto/mlkem`) + **HKDF-SHA-512** forward-secret session handshakes
+  (`internal/pqsession`) across `mitt`, `seance`, `omen`, and `covenant`.
+- Replaced XChaCha20-Poly1305 with **AES-256-GCM** using RFC 8446 directional
+  counter-XOR nonces and AAD-authenticated frame headers; `mitt` now encrypts
+  filenames inside the PQ session and authenticates filename + size via AAD;
+  `seance` re-encrypts relayed chat frames per peer with the resolved
+  authenticated sender nick.
+- Raised generated room password entropy from ~35.5 bits to ~89.7 bits
+  (6 words + 32-bit hex suffix in `ident.GeneratePassword`).
+- Hardened `familiar` outbound HTTPS client to enforce **TLS 1.3** and
+  post-quantum ML-KEM hybrid key exchanges only (`SecP384r1MLKEM1024`,
+  `X25519MLKEM768`, `SecP256r1MLKEM768`).
+- Added CNSA 2.0 **ML-DSA-87** + **SHA-512** release signing (`internal/releasesign`,
+  `cmd/pqsign`) and wired `.github/workflows/release.yml` to sign every release
+  archive and emit `.mldsa87.sig` and `.sha512` sidecars.
+
 ## Unreleased — Go port
 
 ### Changed

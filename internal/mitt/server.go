@@ -12,6 +12,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/no-way-labs/cauldron/internal/pqsession"
 	"github.com/no-way-labs/cauldron/internal/secretbox"
 )
 
@@ -20,6 +21,7 @@ const (
 	maxConnections = 5
 	maxPerMinute   = 10
 	maxFilename    = 1024
+	maxMetaPlain   = 2 + maxFilename + 8
 )
 
 type ServerConfig struct {
@@ -63,7 +65,7 @@ type Server struct {
 	outMu  sync.Mutex
 }
 
-// NewServer binds only loopback, matching the Zig host's bore-facing design.
+// NewServer binds only loopback for bore-facing or local-only operation.
 func NewServer(port uint16, config ServerConfig, key *secretbox.Key) (*Server, error) {
 	if key == nil {
 		return nil, errors.New("mitt: nil encryption key")
@@ -160,58 +162,81 @@ func (server *Server) Close() error {
 
 func (server *Server) handle(connection net.Conn) error {
 	if server.config.ReadTimeout > 0 {
-		if err := connection.SetReadDeadline(time.Now().Add(server.config.ReadTimeout)); err != nil {
+		if err := connection.SetDeadline(time.Now().Add(server.config.ReadTimeout)); err != nil {
 			return err
 		}
 	}
-	var filenameSize [2]byte
-	if _, err := io.ReadFull(connection, filenameSize[:]); err != nil {
+
+	session, err := pqsession.ServerHandshake(connection, &server.key, pqDomain)
+	if err != nil {
+		time.Sleep(100 * time.Millisecond)
+		server.logf("Authentication failed\n")
+		return errors.New("authentication failed")
+	}
+	defer session.Zero()
+
+	var metaLenBytes [4]byte
+	if _, err := io.ReadFull(connection, metaLenBytes[:]); err != nil {
 		return err
 	}
-	filenameLength := binary.BigEndian.Uint16(filenameSize[:])
-	if filenameLength == 0 || filenameLength > maxFilename {
-		return errors.New("invalid filename")
+	metaLen := binary.BigEndian.Uint32(metaLenBytes[:])
+	if metaLen < 11 || metaLen > maxMetaPlain {
+		return errors.New("invalid metadata length")
 	}
-	filenameBytes := make([]byte, filenameLength)
-	if _, err := io.ReadFull(connection, filenameBytes); err != nil {
+	metaBox := secretbox.Box{Ciphertext: make([]byte, int(metaLen))}
+	if _, err := io.ReadFull(connection, metaBox.Nonce[:]); err != nil {
 		return err
 	}
-	filename := sanitizeFilename(string(filenameBytes))
+	if _, err := io.ReadFull(connection, metaBox.Tag[:]); err != nil {
+		return err
+	}
+	if _, err := io.ReadFull(connection, metaBox.Ciphertext); err != nil {
+		return err
+	}
+	metaPlain, err := session.Open(metaBox, []byte("mitt-v2-meta"))
+	secretbox.Zero(metaBox.Ciphertext)
+	if err != nil {
+		time.Sleep(100 * time.Millisecond)
+		server.logf("Authentication failed\n")
+		return errors.New("authentication failed")
+	}
+	defer secretbox.Zero(metaPlain)
+
+	rawFilename, payloadSize, err := decodeMetadata(metaPlain)
+	if err != nil {
+		server.logf("Rejected: invalid filename\n")
+		return err
+	}
+	filename := sanitizeFilename(rawFilename)
 	if filename == "" {
 		server.logf("Rejected: invalid filename\n")
 		return errors.New("invalid filename")
 	}
-
-	var sizeBytes [8]byte
-	if _, err := io.ReadFull(connection, sizeBytes[:]); err != nil {
-		return err
-	}
-	ciphertextSize := binary.BigEndian.Uint64(sizeBytes[:])
-	if ciphertextSize == 0 || ciphertextSize > MaxPayloadBytes {
-		server.logf("Rejected: invalid size %d bytes (max: %d bytes)\n", ciphertextSize, MaxPayloadBytes)
+	if payloadSize == 0 || payloadSize > MaxPayloadBytes {
+		server.logf("Rejected: invalid size %d bytes (max: %d bytes)\n", payloadSize, MaxPayloadBytes)
 		return errors.New("invalid size")
 	}
-	switch result := checkFilter(filename, ciphertextSize, server.config); result.reason {
+	switch result := checkFilter(filename, payloadSize, server.config); result.reason {
 	case filterExtension:
 		server.logf("Rejected: file type not accepted: %s\n", result.pattern)
 		return errors.New("rejected extension")
 	case filterSize:
-		server.logf("Rejected: max size %dmb, got %dmb\n", server.config.MaxSize/(1024*1024), ciphertextSize/(1024*1024))
+		server.logf("Rejected: max size %dmb, got %dmb\n", server.config.MaxSize/(1024*1024), payloadSize/(1024*1024))
 		return errors.New("rejected size")
 	}
 
-	box := secretbox.Box{Ciphertext: make([]byte, int(ciphertextSize))}
-	defer secretbox.Zero(box.Ciphertext)
-	if _, err := io.ReadFull(connection, box.Nonce[:]); err != nil {
+	dataBox := secretbox.Box{Ciphertext: make([]byte, int(payloadSize))}
+	defer secretbox.Zero(dataBox.Ciphertext)
+	if _, err := io.ReadFull(connection, dataBox.Nonce[:]); err != nil {
 		return err
 	}
-	if _, err := io.ReadFull(connection, box.Tag[:]); err != nil {
+	if _, err := io.ReadFull(connection, dataBox.Tag[:]); err != nil {
 		return err
 	}
-	if _, err := io.ReadFull(connection, box.Ciphertext); err != nil {
+	if _, err := io.ReadFull(connection, dataBox.Ciphertext); err != nil {
 		return err
 	}
-	plaintext, err := secretbox.Open(&server.key, box)
+	plaintext, err := session.Open(dataBox, mittDataAAD(rawFilename, payloadSize))
 	if err != nil {
 		time.Sleep(100 * time.Millisecond)
 		server.logf("Authentication failed\n")
@@ -233,7 +258,25 @@ func (server *Server) handle(connection net.Conn) error {
 		}
 		server.logf("Received: %s (%d bytes) -> %s\n", filename, result.bytes, result.path)
 	}
-	return writeParts(connection, []byte{0})
+
+	ackBox, err := session.Seal([]byte{0}, []byte("mitt-v2-ack"))
+	if err != nil {
+		return err
+	}
+	return writeParts(connection, ackBox.Nonce[:], ackBox.Tag[:], ackBox.Ciphertext)
+}
+
+func decodeMetadata(meta []byte) (string, uint64, error) {
+	if len(meta) < 11 {
+		return "", 0, errors.New("invalid filename")
+	}
+	nameLen := int(binary.BigEndian.Uint16(meta[:2]))
+	if nameLen == 0 || nameLen > maxFilename || 2+nameLen+8 != len(meta) {
+		return "", 0, errors.New("invalid filename")
+	}
+	filename := string(meta[2 : 2+nameLen])
+	size := binary.BigEndian.Uint64(meta[2+nameLen:])
+	return filename, size, nil
 }
 
 func sanitizeFilename(filename string) string {

@@ -19,7 +19,7 @@ import (
 const (
 	MinMembers       = 2
 	MaxMembers       = 255
-	MaxArtifactBytes = 1 << 20
+	MaxArtifactBytes = 8 << 20 // 8 MiB to accommodate ML-DSA-87 signatures
 )
 
 type SignedMember struct {
@@ -134,7 +134,7 @@ func BuildArtifact(artifact Artifact) ([]byte, error) {
 // signatures authenticate the roster only; metadata fields remain unbound.
 func VerifyArtifact(data []byte) (VerifyResult, error) {
 	if len(data) > MaxArtifactBytes {
-		return VerifyResult{}, errors.New("covenant: artifact exceeds 1 MiB")
+		return VerifyResult{}, errors.New("covenant: artifact exceeds 8 MiB")
 	}
 	if err := jsonstrict.Validate(data); err != nil {
 		return VerifyResult{}, fmt.Errorf("covenant: invalid JSON: %w", err)
@@ -317,7 +317,7 @@ func exactHash(object map[string]json.RawMessage, field string) (sigcrypto.Hash,
 	}
 	decoded, err := hex.DecodeString(value)
 	if err != nil || len(decoded) != sigcrypto.HashSize {
-		return sigcrypto.Hash{}, errors.New("expected 64 hexadecimal characters")
+		return sigcrypto.Hash{}, errors.New("expected 128 hexadecimal characters")
 	}
 	var result sigcrypto.Hash
 	copy(result[:], decoded)
@@ -331,7 +331,7 @@ func exactPublicKey(object map[string]json.RawMessage, field string) (sigcrypto.
 	}
 	decoded, err := hex.DecodeString(value)
 	if err != nil || len(decoded) != sigcrypto.PublicKeySize {
-		return sigcrypto.PublicKey{}, errors.New("expected 64 hexadecimal characters")
+		return sigcrypto.PublicKey{}, errors.New("expected ML-DSA-87 public key hex")
 	}
 	var result sigcrypto.PublicKey
 	copy(result[:], decoded)
@@ -345,7 +345,7 @@ func exactSignature(object map[string]json.RawMessage, field string) (sigcrypto.
 	}
 	decoded, err := hex.DecodeString(value)
 	if err != nil || len(decoded) != sigcrypto.SignatureSize {
-		return sigcrypto.Signature{}, errors.New("expected 128 hexadecimal characters")
+		return sigcrypto.Signature{}, errors.New("expected ML-DSA-87 signature hex")
 	}
 	var result sigcrypto.Signature
 	copy(result[:], decoded)

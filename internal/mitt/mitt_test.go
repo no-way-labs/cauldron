@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/no-way-labs/cauldron/internal/pqsession"
 	"github.com/no-way-labs/cauldron/internal/secretbox"
 )
 
@@ -165,11 +166,19 @@ func TestServerRejectionClosesWithoutAck(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer connection.Close()
-	var header bytes.Buffer
-	binary.Write(&header, binary.BigEndian, uint16(len("x.txt")))
-	header.WriteString("x.txt")
-	binary.Write(&header, binary.BigEndian, uint64(2))
-	if _, err := connection.Write(header.Bytes()); err != nil {
+	session, err := pqsession.ClientHandshake(connection, &key, pqDomain)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer session.Zero()
+	metaPlain := encodeMetadata("x.txt", 2)
+	metaBox, err := session.Seal(metaPlain, []byte("mitt-v2-meta"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var metaLen [4]byte
+	binary.BigEndian.PutUint32(metaLen[:], uint32(len(metaBox.Ciphertext)))
+	if err := writeParts(connection, metaLen[:], metaBox.Nonce[:], metaBox.Tag[:], metaBox.Ciphertext); err != nil {
 		t.Fatal(err)
 	}
 	connection.SetReadDeadline(time.Now().Add(time.Second))

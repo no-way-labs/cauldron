@@ -39,3 +39,21 @@ func TestGeneratedShape(t *testing.T) {
 		t.Fatalf("unexpected identifier: %q", generated)
 	}
 }
+
+func TestGeneratedPasswordShapeAndDeterminism(t *testing.T) {
+	deterministic, err := GeneratePasswordFrom(zeroReader{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []byte(words[0] + "-" + words[0] + "-" + words[0] + "-" + words[0] + "-" + words[0] + "-" + words[0] + "-00000000")
+	if !bytes.Equal(deterministic, want) {
+		t.Fatalf("deterministic password = %q, want %q", deterministic, want)
+	}
+	generated, err := GeneratePassword()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !regexp.MustCompile(`^([a-z]+-){6}[0-9a-f]{8}$`).Match(generated) {
+		t.Fatalf("unexpected password shape: %q", generated)
+	}
+}

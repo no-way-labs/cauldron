@@ -1,6 +1,7 @@
 package familiarcore
 
 import (
+	"crypto/tls"
 	"io"
 	"net/http"
 	"os"
@@ -65,6 +66,32 @@ type Config struct {
 	PollErrorDelay time.Duration
 }
 
+// NewPQTLSConfig returns a hardened TLS 1.3 configuration that restricts key
+// exchange to post-quantum ML-KEM hybrid groups (CNSA 2.0 SecP384r1MLKEM1024
+// alongside X25519MLKEM768 and SecP256r1MLKEM768), rejecting TLS 1.2 and
+// classical-only key exchanges.
+func NewPQTLSConfig() *tls.Config {
+	return &tls.Config{
+		MinVersion: tls.VersionTLS13,
+		CurvePreferences: []tls.CurveID{
+			tls.SecP384r1MLKEM1024,
+			tls.X25519MLKEM768,
+			tls.SecP256r1MLKEM768,
+		},
+	}
+}
+
+// NewPQHTTPClient builds an HTTP client whose HTTPS connections enforce
+// TLS 1.3 with post-quantum ML-KEM hybrid key exchange.
+func NewPQHTTPClient(timeout time.Duration) *http.Client {
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport.TLSClientConfig = NewPQTLSConfig()
+	return &http.Client{
+		Timeout:   timeout,
+		Transport: transport,
+	}
+}
+
 func (config Config) withDefaults() Config {
 	if config.APIHost == "" {
 		config.APIHost = DefaultAPIHost
@@ -85,7 +112,7 @@ func (config Config) withDefaults() Config {
 		config.ClaudeURL = defaultClaudeURL
 	}
 	if config.HTTPClient == nil {
-		config.HTTPClient = &http.Client{Timeout: 2 * time.Minute}
+		config.HTTPClient = NewPQHTTPClient(2 * time.Minute)
 	}
 	if config.Logger == nil {
 		config.Logger = os.Stderr

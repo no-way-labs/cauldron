@@ -13,6 +13,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/no-way-labs/cauldron/internal/frame"
+	"github.com/no-way-labs/cauldron/internal/pqsession"
 	"github.com/no-way-labs/cauldron/internal/secretbox"
 	"github.com/no-way-labs/cauldron/internal/sigcrypto"
 )
@@ -42,6 +43,7 @@ type ceremonyResult struct {
 
 type remoteMember struct {
 	connection net.Conn
+	session    *pqsession.Session
 	nick       string
 	writeMu    sync.Mutex
 	publicKey  sigcrypto.PublicKey
@@ -218,16 +220,25 @@ func (server *Server) handleConnection(connection net.Conn) {
 	defer server.wg.Done()
 	admitted := false
 	var member *remoteMember
+	var session *pqsession.Session
 	defer func() {
 		connection.Close()
 		if admitted {
 			server.memberDisconnected(member)
 		}
+		if session != nil {
+			session.Zero()
+		}
 	}()
-	if err := connection.SetReadDeadline(time.Now().Add(server.config.HandshakeTimeout)); err != nil {
+	if err := connection.SetDeadline(time.Now().Add(server.config.HandshakeTimeout)); err != nil {
 		return
 	}
-	join, plaintext, err := readEncrypted(connection, &server.key)
+	var err error
+	session, err = pqsession.ServerHandshake(connection, &server.key, pqDomain)
+	if err != nil {
+		return
+	}
+	join, plaintext, err := readEncrypted(connection, session)
 	if slotHeld {
 		<-server.handshakeSlots
 		slotHeld = false
@@ -253,12 +264,12 @@ func (server *Server) handleConnection(connection net.Conn) {
 		server.mu.Unlock()
 		return
 	}
-	member = &remoteMember{connection: connection, nick: resolved}
+	member = &remoteMember{connection: connection, session: session, nick: resolved}
 	server.members = append(server.members, member)
 	count := len(server.members) + 1
 	server.mu.Unlock()
 	admitted = true
-	if err := connection.SetReadDeadline(time.Time{}); err != nil {
+	if err := connection.SetDeadline(time.Time{}); err != nil {
 		return
 	}
 	server.logf("* %s joined (%d members)\n", member.nick, count)
@@ -267,7 +278,7 @@ func (server *Server) handleConnection(connection net.Conn) {
 	}
 
 	for {
-		value, payload, err := readEncrypted(connection, &server.key)
+		value, payload, err := readEncrypted(connection, session)
 		if err != nil {
 			return
 		}
@@ -586,7 +597,7 @@ func (server *Server) sendMemberWithTimeout(member *remoteMember, messageType by
 		_ = member.connection.SetWriteDeadline(time.Now().Add(timeout))
 		defer member.connection.SetWriteDeadline(time.Time{})
 	}
-	return sendEncrypted(member.connection, nil, &server.key, messageType, "system", payload, server.config.Now())
+	return sendEncrypted(member.connection, nil, member.session, messageType, "system", payload, server.config.Now())
 }
 
 func (server *Server) deliverMembers(members []*remoteMember, messageType byte, payload []byte) error {
@@ -632,15 +643,18 @@ func preflightArtifact(version, group string, now time.Time, session, rosterHash
 
 func artifactEncodedSize(artifact Artifact) int {
 	// Fixed writer punctuation plus variable escaped strings and decimal fields.
+	hashHex := 2 * sigcrypto.HashSize
+	pubHex := 2 * sigcrypto.PublicKeySize
+	sigHex := 2 * sigcrypto.SignatureSize
 	length := len(`{"covenant_version":"`) + escapedLength(artifact.Version) +
 		len(`","group_name":"`) + escapedLength(artifact.GroupName) +
 		len(`","created_at":`) + len(fmt.Sprintf("%d", artifact.CreatedAt)) +
-		len(`,"session_id":"`) + 64 + len(`","roster_hash":"`) + 64 + len(`","members":[`)
+		len(`,"session_id":"`) + hashHex + len(`","roster_hash":"`) + hashHex + len(`","members":[`)
 	for index, member := range artifact.Members {
 		if index > 0 {
 			length++
 		}
-		length += len(`{"nick":"`) + escapedLength(member.Nick) + len(`","pubkey":"`) + 64 + len(`","signature":"`) + 128 + len(`"}`)
+		length += len(`{"nick":"`) + escapedLength(member.Nick) + len(`","pubkey":"`) + pubHex + len(`","signature":"`) + sigHex + len(`"}`)
 	}
 	return length + len(`],"member_count":`) + len(fmt.Sprintf("%d", len(artifact.Members))) + 1
 }

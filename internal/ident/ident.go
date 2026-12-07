@@ -1,9 +1,11 @@
-// Package ident generates Cauldron's human-readable room passwords and nicks.
+// Package ident generates Cauldron's human-readable nicks and high-entropy
+// room passwords.
 package ident
 
 import (
 	"crypto/rand"
 	_ "embed"
+	"encoding/hex"
 	"fmt"
 	"io"
 	"math/big"
@@ -33,13 +35,13 @@ func loadWords() []string {
 	return loaded
 }
 
-// Generate returns word-word-word-N using the exact embedded 787-word list.
-// N is in [0,99] and deliberately is not zero-padded.
+// Generate returns a compact display identifier word-word-word-N using the
+// embedded 787-word list (<= 32 bytes, suitable for display nicknames).
 func Generate() ([]byte, error) {
 	return GenerateFrom(rand.Reader)
 }
 
-// GenerateFrom injects randomness for deterministic tests.
+// GenerateFrom injects randomness for deterministic nick tests.
 func GenerateFrom(random io.Reader) ([]byte, error) {
 	if random == nil {
 		return nil, fmt.Errorf("ident: nil randomness source")
@@ -64,6 +66,48 @@ func GenerateFrom(random io.Reader) ([]byte, error) {
 	result = append(result, words[indexes[2]]...)
 	result = append(result, '-')
 	result = strconv.AppendInt(result, number.Int64(), 10)
+	return result, nil
+}
+
+// GeneratePassword returns a high-entropy room password combining six
+// independently chosen words from the 787-word list and 32 bits of hex
+// randomness (~89.7 bits of entropy) for offline HNDL resistance alongside
+// Argon2id and ML-KEM-1024.
+func GeneratePassword() ([]byte, error) {
+	return GeneratePasswordFrom(rand.Reader)
+}
+
+// GeneratePasswordFrom injects randomness for deterministic password tests.
+func GeneratePasswordFrom(random io.Reader) ([]byte, error) {
+	if random == nil {
+		return nil, fmt.Errorf("ident: nil randomness source")
+	}
+	const wordCount = 6
+	chosen := make([]string, wordCount)
+	totalLen := wordCount + 8 // hyphens + 8 hex chars
+	for i := range chosen {
+		value, err := rand.Int(random, big.NewInt(int64(len(words))))
+		if err != nil {
+			return nil, fmt.Errorf("ident: choose password word %d: %w", i+1, err)
+		}
+		chosen[i] = words[int(value.Int64())]
+		totalLen += len(chosen[i])
+	}
+	var suffix [4]byte
+	if _, err := io.ReadFull(random, suffix[:]); err != nil {
+		return nil, fmt.Errorf("ident: choose password suffix: %w", err)
+	}
+	result := make([]byte, 0, totalLen)
+	for i, w := range chosen {
+		if i > 0 {
+			result = append(result, '-')
+		}
+		result = append(result, w...)
+	}
+	result = append(result, '-')
+	var encoded [8]byte
+	hex.Encode(encoded[:], suffix[:])
+	result = append(result, encoded[:]...)
 	return result, nil
 }
 

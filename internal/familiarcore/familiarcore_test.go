@@ -3,6 +3,7 @@ package familiarcore
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"io"
@@ -196,5 +197,83 @@ func TestExplicitZeroCooldownIsPreserved(t *testing.T) {
 	}
 	if got := (Config{}).withDefaults().Cooldown; got != 2*time.Second {
 		t.Fatalf("default cooldown = %s, want 2s", got)
+	}
+}
+
+func TestDefaultHTTPClientEnforcesTLS13PostQuantumKeyExchange(t *testing.T) {
+	cfg := (Config{}).withDefaults()
+	transport, ok := cfg.HTTPClient.Transport.(*http.Transport)
+	if !ok || transport.TLSClientConfig == nil {
+		t.Fatalf("default HTTP client lacks explicit TLS config")
+	}
+	tlsCfg := transport.TLSClientConfig
+	if tlsCfg.MinVersion != tls.VersionTLS13 {
+		t.Fatalf("MinVersion = %#x, want TLS 1.3 (%#x)", tlsCfg.MinVersion, tls.VersionTLS13)
+	}
+	allowed := map[tls.CurveID]bool{
+		tls.SecP384r1MLKEM1024: true,
+		tls.X25519MLKEM768:     true,
+		tls.SecP256r1MLKEM768:  true,
+	}
+	if len(tlsCfg.CurvePreferences) != len(allowed) {
+		t.Fatalf("CurvePreferences = %v, want only PQ hybrid groups", tlsCfg.CurvePreferences)
+	}
+	for _, curve := range tlsCfg.CurvePreferences {
+		if !allowed[curve] {
+			t.Fatalf("non-PQ curve enabled in CurvePreferences: %v", curve)
+		}
+	}
+
+	// Verify live TLS 1.3 PQ server succeeds while TLS 1.2 and classical-only
+	// TLS 1.3 servers are rejected.
+	makeClient := func(srv *httptest.Server) *http.Client {
+		base := srv.Client().Transport.(*http.Transport).Clone()
+		pqCfg := NewPQTLSConfig()
+		pqCfg.RootCAs = base.TLSClientConfig.RootCAs
+		base.TLSClientConfig = pqCfg
+		return &http.Client{Timeout: 2 * time.Second, Transport: base}
+	}
+
+	// 1. TLS 1.3 with PQ hybrid (SecP384r1MLKEM1024) must succeed.
+	pqServer := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	pqServer.TLS = &tls.Config{
+		MinVersion:       tls.VersionTLS13,
+		CurvePreferences: []tls.CurveID{tls.SecP384r1MLKEM1024},
+	}
+	pqServer.StartTLS()
+	defer pqServer.Close()
+	resp, err := makeClient(pqServer).Get(pqServer.URL)
+	if err != nil {
+		t.Fatalf("PQ TLS 1.3 request failed: %v", err)
+	}
+	resp.Body.Close()
+
+	// 2. TLS 1.2-only server must be rejected.
+	tls12Server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	tls12Server.TLS = &tls.Config{MaxVersion: tls.VersionTLS12}
+	tls12Server.StartTLS()
+	defer tls12Server.Close()
+	if resp, err := makeClient(tls12Server).Get(tls12Server.URL); err == nil {
+		resp.Body.Close()
+		t.Fatal("TLS 1.2 server was accepted")
+	}
+
+	// 3. Classical-only TLS 1.3 server (X25519 without ML-KEM) must be rejected.
+	classicalServer := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	classicalServer.TLS = &tls.Config{
+		MinVersion:       tls.VersionTLS13,
+		CurvePreferences: []tls.CurveID{tls.X25519, tls.CurveP256},
+	}
+	classicalServer.StartTLS()
+	defer classicalServer.Close()
+	if resp, err := makeClient(classicalServer).Get(classicalServer.URL); err == nil {
+		resp.Body.Close()
+		t.Fatal("classical-only TLS 1.3 server was accepted")
 	}
 }

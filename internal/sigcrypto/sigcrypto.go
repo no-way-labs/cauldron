@@ -1,46 +1,71 @@
-// Package sigcrypto implements the exact Ed25519 and BLAKE2b surfaces shared by
-// omen and covenant. The two roster hash formats deliberately have separate
-// functions because their byte order differs.
+// Package sigcrypto implements Cauldron's v2 CNSA 2.0 post-quantum signature
+// and hashing surfaces: FIPS 204 ML-DSA-87 and FIPS 180-4 SHA-512.
 package sigcrypto
 
 import (
 	"bytes"
-	"crypto/ed25519"
 	"crypto/rand"
+	"crypto/sha512"
 	"errors"
 	"fmt"
 	"io"
 	"sort"
 
+	"filippo.io/mldsa"
 	"github.com/no-way-labs/cauldron/internal/secretbox"
-	"golang.org/x/crypto/blake2b"
 )
 
 const (
-	PublicKeySize  = ed25519.PublicKeySize
-	PrivateKeySize = ed25519.PrivateKeySize
-	SignatureSize  = ed25519.SignatureSize
-	HashSize       = blake2b.Size256
+	PublicKeySize  = mldsa.MLDSA87PublicKeySize // 2592 bytes
+	PrivateKeySize = mldsa.PrivateKeySize       // 32-byte seed
+	SignatureSize  = mldsa.MLDSA87SignatureSize // 4627 bytes
+	HashSize       = sha512.Size                // 64 bytes (SHA-512)
+
+	// FIPS 204 context strings provide cryptographic domain separation across
+	// signature uses.
+	ContextOmenCommitment  = "cauldron-v2-omen-commitment"
+	ContextOmenArtifact    = "cauldron-v2-omen-artifact"
+	ContextCovenantRoster  = "cauldron-v2-covenant-roster"
+	ContextReleaseArtifact = "cauldron-v2-release-artifact"
 )
 
 type PublicKey [PublicKeySize]byte
 type Signature [SignatureSize]byte
 type Hash [HashSize]byte
 
-// KeyPair owns an Ed25519 private key. Call Zero when it is no longer needed.
+// KeyPair owns an ML-DSA-87 private key and its 32-byte seed. Call Zero when
+// it is no longer needed.
 type KeyPair struct {
 	public  PublicKey
-	private ed25519.PrivateKey
+	seed    [PrivateKeySize]byte
+	private *mldsa.PrivateKey
 }
 
+// DeriveIdentity deterministically derives an ML-DSA-87 identity from a
+// passphrase via Argon2id.
 func DeriveIdentity(passphrase []byte) (KeyPair, error) {
-	seed, err := secretbox.Derive(passphrase, secretbox.IdentityV2Salt)
+	seed, err := secretbox.Derive(passphrase, secretbox.IdentityV3Salt)
 	if err != nil {
 		return KeyPair{}, err
 	}
 	defer secretbox.ZeroKey(&seed)
-	private := ed25519.NewKeyFromSeed(seed[:])
-	return keyPairFromPrivate(private), nil
+	return NewKeyPairFromSeed(seed[:])
+}
+
+// NewKeyPairFromSeed constructs an ML-DSA-87 KeyPair from an exact 32-byte seed.
+func NewKeyPairFromSeed(seed []byte) (KeyPair, error) {
+	if len(seed) != PrivateKeySize {
+		return KeyPair{}, fmt.Errorf("sigcrypto: seed length %d, want %d", len(seed), PrivateKeySize)
+	}
+	private, err := mldsa.NewPrivateKey(mldsa.MLDSA87(), seed)
+	if err != nil {
+		return KeyPair{}, fmt.Errorf("sigcrypto: create ML-DSA-87 key: %w", err)
+	}
+	var kp KeyPair
+	copy(kp.seed[:], seed)
+	copy(kp.public[:], private.PublicKey().Bytes())
+	kp.private = private
+	return kp, nil
 }
 
 func GenerateIdentity() (KeyPair, error) {
@@ -48,17 +73,15 @@ func GenerateIdentity() (KeyPair, error) {
 }
 
 func GenerateIdentityFrom(random io.Reader) (KeyPair, error) {
-	_, private, err := ed25519.GenerateKey(random)
-	if err != nil {
-		return KeyPair{}, fmt.Errorf("sigcrypto: generate identity: %w", err)
+	if random == nil {
+		return KeyPair{}, errors.New("sigcrypto: nil randomness source")
 	}
-	return keyPairFromPrivate(private), nil
-}
-
-func keyPairFromPrivate(private ed25519.PrivateKey) KeyPair {
-	var public PublicKey
-	copy(public[:], private[32:])
-	return KeyPair{public: public, private: private}
+	var seed [PrivateKeySize]byte
+	if _, err := io.ReadFull(random, seed[:]); err != nil {
+		return KeyPair{}, fmt.Errorf("sigcrypto: generate identity seed: %w", err)
+	}
+	defer secretbox.Zero(seed[:])
+	return NewKeyPairFromSeed(seed[:])
 }
 
 func (k *KeyPair) Public() PublicKey {
@@ -68,12 +91,46 @@ func (k *KeyPair) Public() PublicKey {
 	return k.public
 }
 
+// Seed returns a copy of the 32-byte ML-DSA-87 private seed.
+func (k *KeyPair) Seed() ([PrivateKeySize]byte, error) {
+	if k == nil || k.private == nil {
+		return [PrivateKeySize]byte{}, errors.New("sigcrypto: unavailable private key")
+	}
+	return k.seed, nil
+}
+
+// Sign creates a hedged ML-DSA-87 signature with an empty FIPS 204 context.
 func (k *KeyPair) Sign(message []byte) (Signature, error) {
-	if k == nil || len(k.private) != PrivateKeySize {
+	return k.SignWithContext(message, "")
+}
+
+// SignWithContext creates a hedged ML-DSA-87 signature bound to context.
+func (k *KeyPair) SignWithContext(message []byte, context string) (Signature, error) {
+	if k == nil || k.private == nil {
 		return Signature{}, errors.New("sigcrypto: unavailable private key")
 	}
+	raw, err := k.private.Sign(rand.Reader, message, &mldsa.Options{Context: context})
+	if err != nil {
+		return Signature{}, fmt.Errorf("sigcrypto: ML-DSA-87 sign: %w", err)
+	}
 	var signature Signature
-	copy(signature[:], ed25519.Sign(k.private, message))
+	copy(signature[:], raw)
+	return signature, nil
+}
+
+// SignDeterministicWithContext creates a deterministic ML-DSA-87 signature
+// bound to context. Use only when reproducible output is required (such as
+// test vectors).
+func (k *KeyPair) SignDeterministicWithContext(message []byte, context string) (Signature, error) {
+	if k == nil || k.private == nil {
+		return Signature{}, errors.New("sigcrypto: unavailable private key")
+	}
+	raw, err := k.private.SignDeterministic(message, &mldsa.Options{Context: context})
+	if err != nil {
+		return Signature{}, fmt.Errorf("sigcrypto: ML-DSA-87 deterministic sign: %w", err)
+	}
+	var signature Signature
+	copy(signature[:], raw)
 	return signature, nil
 }
 
@@ -81,17 +138,31 @@ func (k *KeyPair) Zero() {
 	if k == nil {
 		return
 	}
-	secretbox.Zero(k.private)
+	secretbox.Zero(k.seed[:])
 	k.private = nil
 	k.public = PublicKey{}
 }
 
 func Verify(public PublicKey, message []byte, signature Signature) bool {
-	return ed25519.Verify(ed25519.PublicKey(public[:]), message, signature[:])
+	return VerifyWithContext(public, message, signature, "")
 }
 
-func Blake256(parts ...[]byte) Hash {
-	h, _ := blake2b.New256(nil)
+func VerifyWithContext(public PublicKey, message []byte, signature Signature, context string) bool {
+	pk, err := mldsa.NewPublicKey(mldsa.MLDSA87(), public[:])
+	if err != nil {
+		return false
+	}
+	return mldsa.Verify(pk, message, signature[:], &mldsa.Options{Context: context}) == nil
+}
+
+// Fingerprint returns the SHA-512 hash of an ML-DSA-87 public key for compact
+// human-readable display.
+func Fingerprint(public PublicKey) Hash {
+	return SHA512([]byte("cauldron-v2-pubkey-fp:"), public[:])
+}
+
+func SHA512(parts ...[]byte) Hash {
+	h := sha512.New()
 	for _, part := range parts {
 		_, _ = h.Write(part)
 	}
@@ -113,13 +184,14 @@ type OmenCommitment struct {
 }
 
 func MakeCommitment(vote byte, blinding [32]byte) Hash {
-	return Blake256([]byte{vote}, blinding[:])
+	return SHA512([]byte("cauldron-v2-commit:"), []byte{vote}, blinding[:])
 }
 
-// OmenRosterHash hashes peers in supplied order; it does not sort or validate
-// canonical slot coverage.
+// OmenRosterHash hashes peers in supplied order using SHA-512; it does not
+// sort or validate canonical slot coverage.
 func OmenRosterHash(peers []OmenPeer) (Hash, error) {
-	h, _ := blake2b.New256(nil)
+	h := sha512.New()
+	_, _ = h.Write([]byte("cauldron-v2-omen-roster:"))
 	for _, peer := range peers {
 		if len(peer.Nick) > 255 {
 			return Hash{}, fmt.Errorf("sigcrypto: omen nick length %d exceeds u8", len(peer.Nick))
@@ -134,7 +206,8 @@ func OmenRosterHash(peers []OmenPeer) (Hash, error) {
 }
 
 func OmenCommitSetHash(commitments []OmenCommitment) Hash {
-	h, _ := blake2b.New256(nil)
+	h := sha512.New()
+	_, _ = h.Write([]byte("cauldron-v2-omen-commitset:"))
 	for _, commitment := range commitments {
 		_, _ = h.Write([]byte{commitment.Slot})
 		_, _ = h.Write(commitment.Commitment[:])
@@ -149,14 +222,22 @@ func SignOmenCommitment(key *KeyPair, rosterHash, commitment Hash) (Signature, e
 	message = append(message, rosterHash[:]...)
 	message = append(message, commitment[:]...)
 	defer secretbox.Zero(message)
-	return key.Sign(message)
+	return key.SignWithContext(message, ContextOmenCommitment)
 }
 
 func VerifyOmenCommitment(public PublicKey, rosterHash, commitment Hash, signature Signature) bool {
 	var message [2 * HashSize]byte
 	copy(message[:HashSize], rosterHash[:])
 	copy(message[HashSize:], commitment[:])
-	return Verify(public, message[:], signature)
+	return VerifyWithContext(public, message[:], signature, ContextOmenCommitment)
+}
+
+func SignOmenArtifact(key *KeyPair, contentHash Hash) (Signature, error) {
+	return key.SignWithContext(contentHash[:], ContextOmenArtifact)
+}
+
+func VerifyOmenArtifact(public PublicKey, contentHash Hash, signature Signature) bool {
+	return VerifyWithContext(public, contentHash[:], signature, ContextOmenArtifact)
 }
 
 type CovenantMember struct {
@@ -164,14 +245,16 @@ type CovenantMember struct {
 	PublicKey PublicKey
 }
 
-// CovenantRosterHash sorts a copy by public key before hashing. Equal public
-// keys are rejected because their order and identity would be ambiguous.
+// CovenantRosterHash sorts a copy by public key before hashing with SHA-512.
+// Equal public keys are rejected because their order and identity would be
+// ambiguous.
 func CovenantRosterHash(members []CovenantMember) (Hash, []CovenantMember, error) {
 	sorted := append([]CovenantMember(nil), members...)
 	sort.Slice(sorted, func(i, j int) bool {
 		return bytes.Compare(sorted[i].PublicKey[:], sorted[j].PublicKey[:]) < 0
 	})
-	h, _ := blake2b.New256(nil)
+	h := sha512.New()
+	_, _ = h.Write([]byte("cauldron-v2-covenant-roster:"))
 	for i, member := range sorted {
 		if len(member.Nick) > 255 {
 			return Hash{}, nil, fmt.Errorf("sigcrypto: covenant nick length %d exceeds u8", len(member.Nick))
@@ -189,9 +272,17 @@ func CovenantRosterHash(members []CovenantMember) (Hash, []CovenantMember, error
 }
 
 func SignCovenantRoster(key *KeyPair, rosterHash Hash) (Signature, error) {
-	return key.Sign(rosterHash[:])
+	return key.SignWithContext(rosterHash[:], ContextCovenantRoster)
 }
 
 func VerifyCovenantRoster(public PublicKey, rosterHash Hash, signature Signature) bool {
-	return Verify(public, rosterHash[:], signature)
+	return VerifyWithContext(public, rosterHash[:], signature, ContextCovenantRoster)
+}
+
+func SignRelease(key *KeyPair, message []byte) (Signature, error) {
+	return key.SignWithContext(message, ContextReleaseArtifact)
+}
+
+func VerifyRelease(public PublicKey, message []byte, signature Signature) bool {
+	return VerifyWithContext(public, message, signature, ContextReleaseArtifact)
 }

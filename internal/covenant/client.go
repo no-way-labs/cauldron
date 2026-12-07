@@ -10,6 +10,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/no-way-labs/cauldron/internal/pqsession"
 	"github.com/no-way-labs/cauldron/internal/secretbox"
 	"github.com/no-way-labs/cauldron/internal/sigcrypto"
 )
@@ -25,7 +26,7 @@ type ClientConfig struct {
 
 type Client struct {
 	connection net.Conn
-	key        secretbox.Key
+	session    *pqsession.Session
 	identity   *sigcrypto.KeyPair
 	config     ClientConfig
 	writeMu    sync.Mutex
@@ -64,28 +65,32 @@ func Connect(ctx context.Context, config ClientConfig, key *secretbox.Key, ident
 	if err != nil {
 		return nil, err
 	}
-	client := &Client{connection: connection, key: *key, identity: identity, config: config}
 	if config.Timeout > 0 {
 		if err := connection.SetDeadline(time.Now().Add(config.Timeout)); err != nil {
 			connection.Close()
-			secretbox.ZeroKey(&client.key)
 			return nil, err
 		}
 	}
-	if err := sendEncrypted(connection, &client.writeMu, &client.key, MessageJoin, config.Nick, []byte(Magic), config.Now()); err != nil {
+	session, err := pqsession.ClientHandshake(connection, key, pqDomain)
+	if err != nil {
 		connection.Close()
-		secretbox.ZeroKey(&client.key)
+		return nil, fmt.Errorf("covenant: handshake failed: %w", err)
+	}
+	client := &Client{connection: connection, session: session, identity: identity, config: config}
+	if err := sendEncrypted(connection, &client.writeMu, client.session, MessageJoin, config.Nick, []byte(Magic), config.Now()); err != nil {
+		connection.Close()
+		client.session.Zero()
 		return nil, err
 	}
 	public := identity.Public()
-	if err := sendEncrypted(connection, &client.writeMu, &client.key, MessagePublicKey, config.Nick, public[:], config.Now()); err != nil {
+	if err := sendEncrypted(connection, &client.writeMu, client.session, MessagePublicKey, config.Nick, public[:], config.Now()); err != nil {
 		connection.Close()
-		secretbox.ZeroKey(&client.key)
+		client.session.Zero()
 		return nil, err
 	}
 	if err := connection.SetDeadline(time.Time{}); err != nil {
 		connection.Close()
-		secretbox.ZeroKey(&client.key)
+		client.session.Zero()
 		return nil, err
 	}
 	return client, nil
@@ -97,7 +102,7 @@ func (client *Client) Run(ctx context.Context) ([]byte, error) {
 	defer stop()
 	defer client.Close()
 	for {
-		value, payload, err := readEncrypted(client.connection, &client.key)
+		value, payload, err := readEncrypted(client.connection, client.session)
 		if err != nil {
 			if ctx.Err() != nil {
 				return nil, ctx.Err()
@@ -130,7 +135,7 @@ func (client *Client) Run(ctx context.Context) ([]byte, error) {
 				if err != nil {
 					return err
 				}
-				if err := sendEncrypted(client.connection, &client.writeMu, &client.key, MessageSignature, client.config.Nick, signature[:], client.config.Now()); err != nil {
+				if err := sendEncrypted(client.connection, &client.writeMu, client.session, MessageSignature, client.config.Nick, signature[:], client.config.Now()); err != nil {
 					return err
 				}
 				client.signed = true
@@ -163,7 +168,8 @@ func (client *Client) Run(ctx context.Context) ([]byte, error) {
 				client.roster, client.rosterHash = members, hash
 				fmt.Fprintf(client.config.Logger, "\nRoster (%d members):\n", len(members))
 				for _, member := range members {
-					fmt.Fprintf(client.config.Logger, "  * %s  %x...\n", member.Nick, member.PublicKey[:4])
+					fp := sigcrypto.Fingerprint(member.PublicKey)
+					fmt.Fprintf(client.config.Logger, "  * %s  %x...\n", member.Nick, fp[:8])
 				}
 				return nil
 			case MessageCovenant:
@@ -225,7 +231,7 @@ func (client *Client) Close() error {
 		if client.connection != nil {
 			err = client.connection.Close()
 		}
-		secretbox.ZeroKey(&client.key)
+		client.session.Zero()
 	})
 	return err
 }

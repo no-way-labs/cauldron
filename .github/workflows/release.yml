@@ -122,7 +122,7 @@ jobs:
           echo "$output"
           grep -F "$VERSION" <<<"$output"
 
-      - name: Package binary and checksum
+      - name: Package binary and checksums
         if: matrix.app == needs.metadata.outputs.app
         shell: bash
         env:
@@ -133,6 +133,7 @@ jobs:
           cd dist
           cp ../LICENSE ../THIRD_PARTY_NOTICES .
           tar -czf "$ARTIFACT.tar.gz" "$APP" LICENSE THIRD_PARTY_NOTICES
+          sha512sum "$ARTIFACT.tar.gz" > "$ARTIFACT.tar.gz.sha512"
           sha256sum "$ARTIFACT.tar.gz" > "$ARTIFACT.tar.gz.sha256"
 
       - name: Upload artifact
@@ -143,6 +144,7 @@ jobs:
           if-no-files-found: error
           path: |
             dist/${{ matrix.artifact }}.tar.gz
+            dist/${{ matrix.artifact }}.tar.gz.sha512
             dist/${{ matrix.artifact }}.tar.gz.sha256
 
   release:
@@ -157,10 +159,35 @@ jobs:
         with:
           ref: ${{ needs.metadata.outputs.tag }}
 
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
       - name: Download release artifacts
         uses: actions/download-artifact@v4
         with:
           path: artifacts
+
+      - name: Sign release archives with ML-DSA-87
+        shell: bash
+        env:
+          CAULDRON_RELEASE_MLDSA87_SEED: ${{ secrets.CAULDRON_RELEASE_MLDSA87_SEED }}
+        run: |
+          set -euo pipefail
+          if [ -z "$CAULDRON_RELEASE_MLDSA87_SEED" ]; then
+            echo "Error: CAULDRON_RELEASE_MLDSA87_SEED secret is required for CNSA 2.0 ML-DSA-87 release signing." >&2
+            echo "Generate a keypair with: go run ./cmd/pqsign keygen --pub-out RELEASE_KEY.mldsa87.pub" >&2
+            exit 1
+          fi
+          shopt -s nullglob
+          archives=(artifacts/*/*.tar.gz)
+          if [ "${#archives[@]}" -eq 0 ]; then
+            echo "Error: no release archives found to sign." >&2
+            exit 1
+          fi
+          go run ./cmd/pqsign sign "${archives[@]}"
 
       - name: Create release notes
         shell: bash
@@ -171,20 +198,30 @@ jobs:
         run: |
           set -euo pipefail
           case "$APP" in
-            mitt) description="Encrypted, ephemeral file and data transfer." ;;
-            seance) description="Ephemeral encrypted group chat with a loopback bot API." ;;
-            familiar) description="Claude-powered participant for seance rooms." ;;
-            omen) description="Encrypted, verifiable commit-reveal voting. The v1 artifact is linkable and does not provide ballot anonymity." ;;
-            covenant) description="Mutually signed membership ceremonies and strict artifact verification." ;;
+            mitt) description="Post-quantum encrypted, ephemeral file and data transfer (ML-KEM-1024 + AES-256-GCM)." ;;
+            seance) description="Post-quantum ephemeral encrypted group chat with a loopback bot API (ML-KEM-1024 + AES-256-GCM)." ;;
+            familiar) description="Claude-powered participant for seance rooms (TLS 1.3 ML-KEM hybrid enforced)." ;;
+            omen) description="Post-quantum encrypted, verifiable commit-reveal voting (ML-KEM-1024 + ML-DSA-87 + SHA-512). The artifact is linkable and does not provide ballot anonymity." ;;
+            covenant) description="Post-quantum mutually signed membership ceremonies and strict artifact verification (ML-KEM-1024 + ML-DSA-87 + SHA-512)." ;;
           esac
           {
             echo "# $APP $VERSION"
             echo
             echo "$description"
             echo
-            echo "Download the archive for your platform, verify its SHA-256 sidecar, and extract the binary. See the repository README and SECURITY.md for usage and threat-model details."
+            echo "Download the archive for your platform, verify its ML-DSA-87 signature (\`.mldsa87.sig\`) and SHA-512 sidecar, and extract the binary. See the repository README and SECURITY.md for usage and threat-model details."
             echo
-            echo "## SHA-256 checksums"
+            echo "## Verify ML-DSA-87 signature"
+            echo '```bash'
+            echo 'go run ./cmd/pqsign verify <archive>.tar.gz --pubkey RELEASE_KEY.mldsa87.pub'
+            echo '```'
+            echo
+            echo "## SHA-512 checksums (CNSA 2.0)"
+            echo '```text'
+            find artifacts -name '*.sha512' -type f -exec cat {} + | sort
+            echo '```'
+            echo
+            echo "## SHA-256 checksums (Homebrew compatibility)"
             echo '```text'
             find artifacts -name '*.sha256' -type f -exec cat {} + | sort
             echo '```'
@@ -196,6 +233,8 @@ jobs:
           tag_name: ${{ needs.metadata.outputs.tag }}
           files: |
             artifacts/*/*.tar.gz
+            artifacts/*/*.tar.gz.mldsa87.sig
+            artifacts/*/*.sha512
             artifacts/*/*.sha256
           body_path: release_notes.md
           draft: false

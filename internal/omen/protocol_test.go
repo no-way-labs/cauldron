@@ -91,7 +91,7 @@ func TestProtocolRejectsTrailingTruncatedAndNonCanonicalPayloads(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	payload[1+97] = 0 // duplicate slot zero
+	payload[1+1+sigcrypto.HashSize+sigcrypto.SignatureSize] = 0 // duplicate slot zero
 	if _, _, err := DecodeCommitSet(payload); err == nil {
 		t.Fatal("accepted duplicate commitment slot")
 	}

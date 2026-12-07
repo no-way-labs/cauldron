@@ -27,7 +27,7 @@ func TestGoCeremonyEndToEnd(t *testing.T) {
 	fixed := time.Unix(1_700_000_000, 0)
 	server, err := NewServer(ServerConfig{
 		Nick: "host", GroupName: "test group", Version: "0.2.0", Logger: &logs,
-		Now: func() time.Time { return fixed }, Random: bytes.NewReader(bytes.Repeat([]byte{9}, 32)),
+		Now: func() time.Time { return fixed }, Random: bytes.NewReader(bytes.Repeat([]byte{9}, sigcrypto.HashSize)),
 	}, &key, &host)
 	if err != nil {
 		t.Fatal(err)
@@ -198,11 +198,11 @@ func TestServerRejectsNegativeTimeouts(t *testing.T) {
 }
 
 func FuzzDecodeRoster(f *testing.F) {
-	seed := make([]byte, 0, 1+2*(1+1+32))
+	seed := make([]byte, 0, 1+2*(1+1+sigcrypto.PublicKeySize))
 	seed = append(seed, 2, 1, 'a')
-	seed = append(seed, make([]byte, 32)...)
+	seed = append(seed, make([]byte, sigcrypto.PublicKeySize)...)
 	seed = append(seed, 1, 'b')
-	seed = append(seed, bytes.Repeat([]byte{1}, 32)...)
+	seed = append(seed, bytes.Repeat([]byte{1}, sigcrypto.PublicKeySize)...)
 	f.Add(seed)
 	f.Add([]byte{})
 	f.Fuzz(func(t *testing.T, input []byte) {

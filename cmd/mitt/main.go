@@ -113,7 +113,7 @@ func runOpen(args []string) int {
 		return 1
 	}
 	if !found {
-		password, err = ident.Generate()
+		password, err = ident.GeneratePassword()
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "Fatal: password generation failed: %v\n", err)
 			return 1

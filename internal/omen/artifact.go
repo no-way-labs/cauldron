@@ -15,7 +15,7 @@ import (
 	"github.com/no-way-labs/cauldron/internal/sigcrypto"
 )
 
-const MaxArtifactBytes = 1 << 20
+const MaxArtifactBytes = 8 << 20 // 8 MiB to accommodate ML-DSA-87 signatures
 
 type Peer struct {
 	Slot      byte
@@ -67,8 +67,8 @@ type VerifyResult struct {
 	RevealSlots []byte
 }
 
-// BuildArtifact writes the exact Zig v1 JSON layout and signs the Blake2b-256
-// hash of every byte preceding the top-level host_signature key.
+// BuildArtifact writes the canonical v2 JSON layout and signs the SHA-512
+// hash of every byte preceding the top-level host_signature key with ML-DSA-87.
 func BuildArtifact(input Artifact, host *sigcrypto.KeyPair) ([]byte, error) {
 	if host == nil {
 		return nil, errors.New("omen: host identity is required")
@@ -153,8 +153,8 @@ func BuildArtifact(input Artifact, host *sigcrypto.KeyPair) ([]byte, error) {
 	appendHex(&output, input.HostPublicKey[:])
 	output.WriteString(`",`)
 
-	contentHash := sigcrypto.Blake256(output.Bytes())
-	signature, err := host.Sign(contentHash[:])
+	contentHash := sigcrypto.SHA512(output.Bytes())
+	signature, err := sigcrypto.SignOmenArtifact(host, contentHash)
 	if err != nil {
 		return nil, err
 	}
@@ -173,7 +173,7 @@ func BuildArtifact(input Artifact, host *sigcrypto.KeyPair) ([]byte, error) {
 
 func VerifyArtifact(data []byte) (VerifyResult, error) {
 	if len(data) > MaxArtifactBytes {
-		return VerifyResult{}, errors.New("omen: artifact exceeds 1 MiB")
+		return VerifyResult{}, errors.New("omen: artifact exceeds 8 MiB")
 	}
 	members, err := jsonstrict.TopLevelMembers(data)
 	if err != nil {
@@ -218,8 +218,8 @@ func VerifyArtifact(data []byte) (VerifyResult, error) {
 	computedCounts := ComputeTally(artifact.Reveals, len(artifact.Options))
 	result.TallyMatches = equalCounts(computedCounts, artifact.Counts)
 	result.WinnerValid = artifact.Winner == ComputeWinner(artifact.Options, computedCounts)
-	contentHash := sigcrypto.Blake256(data[:signatureOffset])
-	result.HostSignatureValid = sigcrypto.Verify(artifact.HostPublicKey, contentHash[:], artifact.HostSignature)
+	contentHash := sigcrypto.SHA512(data[:signatureOffset])
+	result.HostSignatureValid = sigcrypto.VerifyOmenArtifact(artifact.HostPublicKey, contentHash, artifact.HostSignature)
 	result.Valid = result.HostSignatureValid && result.RosterHashValid &&
 		result.CommitmentSignaturesValid && result.RosterComplete && result.BijectionValid &&
 		result.TallyMatches && result.WinnerValid
@@ -518,11 +518,11 @@ func decodeReveals(object map[string]json.RawMessage) ([]Reveal, error) {
 		if err != nil || vote > 255 {
 			return nil, errors.New("omen: invalid reveal vote")
 		}
-		blinding, err := exactHash(item, "blinding")
+		blinding, err := exactBlinding(item, "blinding")
 		if err != nil {
 			return nil, errors.New("omen: invalid reveal blinding")
 		}
-		result[index] = Reveal{Vote: byte(vote), Blinding: [32]byte(blinding)}
+		result[index] = Reveal{Vote: byte(vote), Blinding: blinding}
 	}
 	return result, nil
 }
@@ -547,6 +547,20 @@ func exactUint64(object map[string]json.RawMessage, field string) (uint64, error
 	return value, err
 }
 
+func exactBlinding(object map[string]json.RawMessage, field string) ([32]byte, error) {
+	value, err := exactString(object, field)
+	if err != nil {
+		return [32]byte{}, err
+	}
+	decoded, err := hex.DecodeString(value)
+	if err != nil || len(decoded) != 32 {
+		return [32]byte{}, errors.New("expected 64 hexadecimal characters")
+	}
+	var result [32]byte
+	copy(result[:], decoded)
+	return result, nil
+}
+
 func exactHash(object map[string]json.RawMessage, field string) (sigcrypto.Hash, error) {
 	value, err := exactString(object, field)
 	if err != nil {
@@ -554,7 +568,7 @@ func exactHash(object map[string]json.RawMessage, field string) (sigcrypto.Hash,
 	}
 	decoded, err := hex.DecodeString(value)
 	if err != nil || len(decoded) != sigcrypto.HashSize {
-		return sigcrypto.Hash{}, errors.New("expected 64 hexadecimal characters")
+		return sigcrypto.Hash{}, errors.New("expected 128 hexadecimal characters")
 	}
 	var result sigcrypto.Hash
 	copy(result[:], decoded)

@@ -15,6 +15,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/no-way-labs/cauldron/internal/frame"
+	"github.com/no-way-labs/cauldron/internal/pqsession"
 	"github.com/no-way-labs/cauldron/internal/secretbox"
 	"github.com/no-way-labs/cauldron/internal/sigcrypto"
 )
@@ -46,6 +47,7 @@ type voteResult struct {
 
 type remoteVoter struct {
 	connection net.Conn
+	session    *pqsession.Session
 	nick       string
 	slot       byte
 	writeMu    sync.Mutex
@@ -254,18 +256,27 @@ func (server *Server) handleConnection(connection net.Conn) {
 	defer server.wg.Done()
 	admitted := false
 	var voter *remoteVoter
+	var session *pqsession.Session
 	defer func() {
 		_ = connection.Close()
 		if admitted {
 			server.voterDisconnected(voter)
 		}
+		if session != nil {
+			session.Zero()
+		}
 	}()
 	if server.config.HandshakeTimeout > 0 {
-		if err := connection.SetReadDeadline(time.Now().Add(server.config.HandshakeTimeout)); err != nil {
+		if err := connection.SetDeadline(time.Now().Add(server.config.HandshakeTimeout)); err != nil {
 			return
 		}
 	}
-	join, plaintext, err := readEncrypted(connection, &server.key)
+	var err error
+	session, err = pqsession.ServerHandshake(connection, &server.key, pqDomain)
+	if err != nil {
+		return
+	}
+	join, plaintext, err := readEncrypted(connection, session)
 	if slotHeld {
 		<-server.handshakeSlots
 		slotHeld = false
@@ -291,12 +302,12 @@ func (server *Server) handleConnection(connection net.Conn) {
 		server.mu.Unlock()
 		return
 	}
-	voter = &remoteVoter{connection: connection, nick: resolved}
+	voter = &remoteVoter{connection: connection, session: session, nick: resolved}
 	server.voters = append(server.voters, voter)
 	count := len(server.voters) + 1
 	server.mu.Unlock()
 	admitted = true
-	if err := connection.SetReadDeadline(time.Time{}); err != nil {
+	if err := connection.SetDeadline(time.Time{}); err != nil {
 		return
 	}
 	ballotPayload, err := EncodeBallot(server.ballot)
@@ -306,7 +317,7 @@ func (server *Server) handleConnection(connection net.Conn) {
 	server.logf("* %s joined (%d voters)\n", voter.nick, count)
 
 	for {
-		value, payload, err := readEncrypted(connection, &server.key)
+		value, payload, err := readEncrypted(connection, session)
 		if err != nil {
 			return
 		}
@@ -702,7 +713,7 @@ func (server *Server) sendVoterWithTimeout(voter *remoteVoter, messageType byte,
 		_ = voter.connection.SetWriteDeadline(time.Now().Add(timeout))
 		defer voter.connection.SetWriteDeadline(time.Time{})
 	}
-	return sendEncrypted(voter.connection, nil, &server.key, messageType, "system", payload, server.config.Now())
+	return sendEncrypted(voter.connection, nil, voter.session, messageType, "system", payload, server.config.Now())
 }
 
 func (server *Server) Abort() { server.fail(ErrAborted) }
@@ -864,8 +875,11 @@ func (server *Server) logf(format string, args ...any) {
 }
 
 func maximumArtifactSize(version string, ballot Ballot, roster []Peer, now time.Time) int {
+	hashHex := 2 * sigcrypto.HashSize
+	pubHex := 2 * sigcrypto.PublicKeySize
+	sigHex := 2 * sigcrypto.SignatureSize
 	length := len(`{"omen_version":"`) + escapedLength(version) +
-		len(`","session_id":"`) + 64 + len(`","timestamp":`) + len(strconv.FormatUint(uint64(now.Unix()), 10)) +
+		len(`","session_id":"`) + hashHex + len(`","timestamp":`) + len(strconv.FormatUint(uint64(now.Unix()), 10)) +
 		len(`,"question":"`) + escapedLength(ballot.Question) + len(`","options":[`)
 	maxWinner := 0
 	for index, option := range ballot.Options {
@@ -878,19 +892,19 @@ func maximumArtifactSize(version string, ballot Ballot, roster []Peer, now time.
 			maxWinner = escaped
 		}
 	}
-	length += len(`],"voter_count":`) + len(strconv.Itoa(len(roster))) + len(`,"roster_hash":"`) + 64 + len(`","roster":[`)
+	length += len(`],"voter_count":`) + len(strconv.Itoa(len(roster))) + len(`,"roster_hash":"`) + hashHex + len(`","roster":[`)
 	for index, peer := range roster {
 		if index > 0 {
 			length++
 		}
-		length += len(`{"slot":`) + len(strconv.Itoa(int(peer.Slot))) + len(`,"nick":"`) + escapedLength(peer.Nick) + len(`","pubkey":"`) + 64 + len(`"}`)
+		length += len(`{"slot":`) + len(strconv.Itoa(int(peer.Slot))) + len(`,"nick":"`) + escapedLength(peer.Nick) + len(`","pubkey":"`) + pubHex + len(`"}`)
 	}
 	length += len(`],"commitments":[`)
 	for index := range roster {
 		if index > 0 {
 			length++
 		}
-		length += len(`{"slot":`) + len(strconv.Itoa(index)) + len(`,"commitment":"`) + 64 + len(`","signature":"`) + 128 + len(`"}`)
+		length += len(`{"slot":`) + len(strconv.Itoa(index)) + len(`,"commitment":"`) + hashHex + len(`","signature":"`) + sigHex + len(`"}`)
 	}
 	length += len(`],"reveals":[`)
 	for index := range roster {
@@ -906,7 +920,7 @@ func maximumArtifactSize(version string, ballot Ballot, roster []Peer, now time.
 		}
 		length += 2 + escapedLength(option) + 1 + 3
 	}
-	return length + len(`},"winner":"`) + maxWinner + len(`","host_pubkey":"`) + 64 + len(`","host_signature":"`) + 128 + len(`"}`)
+	return length + len(`},"winner":"`) + maxWinner + len(`","host_pubkey":"`) + pubHex + len(`","host_signature":"`) + sigHex + len(`"}`)
 }
 
 func escapedLength(value string) int {

@@ -10,7 +10,7 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/no-way-labs/cauldron/internal/frame"
+	"github.com/no-way-labs/cauldron/internal/pqsession"
 	"github.com/no-way-labs/cauldron/internal/secretbox"
 )
 
@@ -26,7 +26,7 @@ type ClientConfig struct {
 
 type Client struct {
 	connection net.Conn
-	key        secretbox.Key
+	session    *pqsession.Session
 	config     ClientConfig
 	writeMu    sync.Mutex
 	closeOnce  sync.Once
@@ -70,22 +70,27 @@ func Connect(ctx context.Context, config ClientConfig, key *secretbox.Key) (*Cli
 	if err != nil {
 		return nil, err
 	}
+	if config.Timeout > 0 {
+		if err := connection.SetDeadline(time.Now().Add(config.Timeout)); err != nil {
+			_ = connection.Close()
+			return nil, err
+		}
+	}
+	session, err := pqsession.ClientHandshake(connection, key, pqDomain)
+	if err != nil {
+		_ = connection.Close()
+		return nil, fmt.Errorf("seance: handshake failed: %w", err)
+	}
 	client := &Client{
-		connection: connection, key: *key, config: config,
+		connection: connection, session: session, config: config,
 		buffer: NewMessageBuffer(config.Retention),
 	}
 	cleanup := func() {
 		_ = connection.Close()
-		secretbox.ZeroKey(&client.key)
+		session.Zero()
 	}
 	client.running.Store(true)
-	if config.Timeout > 0 {
-		if err := connection.SetDeadline(time.Now().Add(config.Timeout)); err != nil {
-			cleanup()
-			return nil, err
-		}
-	}
-	if err := sendEncrypted(connection, &client.writeMu, &client.key, MessageJoin, config.Nick, []byte(Magic), config.Now()); err != nil {
+	if _, err := sendEncrypted(connection, &client.writeMu, client.session, MessageJoin, config.Nick, []byte(Magic), config.Now()); err != nil {
 		cleanup()
 		return nil, err
 	}
@@ -116,19 +121,12 @@ func (client *Client) Run(ctx context.Context) error {
 	defer stop()
 	defer client.Close()
 	for client.running.Load() {
-		value, err := frame.Read(connection, ValidMessageType)
+		value, plaintext, err := readEncrypted(connection, client.session)
 		if err != nil {
 			if ctx.Err() != nil || !client.running.Load() || errors.Is(err, net.ErrClosed) {
 				return nil
 			}
 			return fmt.Errorf("seance: connection lost: %w", err)
-		}
-		plaintext, openErr := secretbox.Open(&client.key, secretbox.Box{
-			Nonce: value.Nonce, Tag: value.Tag, Ciphertext: value.Ciphertext,
-		})
-		secretbox.Zero(value.Ciphertext)
-		if openErr != nil {
-			continue
 		}
 		switch value.Type {
 		case MessageChat:
@@ -151,7 +149,7 @@ func (client *Client) Run(ctx context.Context) error {
 			client.setPeers(parseNickList(plaintext))
 			client.config.OnEvent(Message{Timestamp: value.Timestamp, Sender: value.Sender, Content: string(plaintext), Type: "nick_list"})
 		default:
-			// Known client-inappropriate frame types are ignored for v1 parity.
+			// Unknown/client-inappropriate frame types are ignored.
 		}
 		secretbox.Zero(plaintext)
 	}
@@ -162,15 +160,11 @@ func (client *Client) SendMessage(text string) error {
 	if len(text) == 0 {
 		return errors.New("seance: message cannot be empty")
 	}
-	value, err := encryptedFrame(&client.key, MessageChat, client.config.Nick, []byte(text), client.config.Now())
+	timestamp, err := sendEncrypted(client.connection, &client.writeMu, client.session, MessageChat, client.config.Nick, []byte(text), client.config.Now())
 	if err != nil {
 		return err
 	}
-	defer secretbox.Zero(value.Ciphertext)
-	if err := writeFrame(client.connection, &client.writeMu, value); err != nil {
-		return err
-	}
-	client.config.OnEvent(Message{Timestamp: value.Timestamp, Sender: client.config.Nick, Content: text, Type: "msg"})
+	client.config.OnEvent(Message{Timestamp: timestamp, Sender: client.config.Nick, Content: text, Type: "msg"})
 	return nil
 }
 
@@ -178,7 +172,8 @@ func (client *Client) SendLeave() error {
 	if !client.running.Load() {
 		return nil
 	}
-	return sendEncrypted(client.connection, &client.writeMu, &client.key, MessageLeave, client.config.Nick, []byte("goodbye"), client.config.Now())
+	_, err := sendEncrypted(client.connection, &client.writeMu, client.session, MessageLeave, client.config.Nick, []byte("goodbye"), client.config.Now())
+	return err
 }
 
 func (client *Client) setPeers(peers []string) {
@@ -234,5 +229,5 @@ func (client *Client) Close() error {
 	return err
 }
 
-// ZeroKey is called after Run has returned and no reader can be using the key.
-func (client *Client) ZeroKey() { secretbox.ZeroKey(&client.key) }
+// ZeroKey is called after Run has returned and no reader can be using the session.
+func (client *Client) ZeroKey() { client.session.Zero() }

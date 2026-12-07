@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/no-way-labs/cauldron/internal/frame"
+	"github.com/no-way-labs/cauldron/internal/pqsession"
 	"github.com/no-way-labs/cauldron/internal/secretbox"
 )
 
@@ -39,8 +40,8 @@ func TestChatCollisionSemanticsHostAndClientMessages(t *testing.T) {
 		t.Fatal(err)
 	}
 	clientMessage := waitMessage(t, firstEvents, "msg", "from second")
-	if clientMessage.Sender != "same" {
-		t.Fatalf("relayed sender = %q, want original unsuffixed header", clientMessage.Sender)
+	if clientMessage.Sender != "same_2" {
+		t.Fatalf("relayed sender = %q, want resolved authenticated nick", clientMessage.Sender)
 	}
 	hostMessage := waitMessage(t, hostEvents, "msg", "from second")
 	if hostMessage.Sender != "same_2" {
@@ -66,32 +67,50 @@ func TestChatCollisionSemanticsHostAndClientMessages(t *testing.T) {
 	second.ZeroKey()
 }
 
-func TestRelayPreservesEntireFrameEnvelope(t *testing.T) {
+func TestRelayAuthenticatesEnvelopeHeadersViaAAD(t *testing.T) {
 	serverSide, recipientSide := net.Pipe()
 	defer serverSide.Close()
 	defer recipientSide.Close()
-	server := &Server{config: ServerConfig{WriteTimeout: time.Second}}
-	recipient := &peer{connection: serverSide, nick: "recipient"}
-	server.peers = []*peer{recipient}
-	var nonce [24]byte
-	copy(nonce[:], bytes.Repeat([]byte{5}, len(nonce)))
-	value := frame.Frame{
-		Type: MessageChat, Timestamp: 123456, Sender: "spoofed",
-		Nonce: nonce, Ciphertext: []byte{9, 8, 7},
+	key := testKey()
+	type hs struct {
+		s   *pqsession.Session
+		err error
 	}
-	copy(value.Tag[:], bytes.Repeat([]byte{6}, len(value.Tag)))
-	done := make(chan error, 1)
-	go func() { done <- server.broadcastFrame(value, nil) }()
-	got, err := frame.Read(recipientSide, ValidMessageType)
+	srvCh := make(chan hs, 1)
+	go func() {
+		s, err := pqsession.ServerHandshake(serverSide, &key, pqDomain)
+		srvCh <- hs{s, err}
+	}()
+	clientSess, err := pqsession.ClientHandshake(recipientSide, &key, pqDomain)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := <-done; err != nil {
+	defer clientSess.Zero()
+	srvRes := <-srvCh
+	if srvRes.err != nil {
+		t.Fatal(srvRes.err)
+	}
+	defer srvRes.s.Zero()
+
+	server := &Server{config: ServerConfig{WriteTimeout: time.Second}}
+	recipient := &peer{connection: serverSide, session: srvRes.s, nick: "recipient"}
+	server.peers = []*peer{recipient}
+	now := time.Unix(123456, 0)
+	go server.broadcastMessage(MessageChat, "alice", []byte("hello pq"), now, nil)
+
+	raw, err := frame.Read(recipientSide, ValidMessageType)
+	if err != nil {
 		t.Fatal(err)
 	}
-	if got.Type != value.Type || got.Timestamp != value.Timestamp || got.Sender != value.Sender ||
-		got.Nonce != value.Nonce || got.Tag != value.Tag || !bytes.Equal(got.Ciphertext, value.Ciphertext) {
-		t.Fatalf("relayed frame changed: %#v != %#v", got, value)
+	// Tampering with sender header must fail AAD verification.
+	tamperedAAD := frame.AAD(raw.Type, raw.Timestamp, "mallory", len(raw.Ciphertext))
+	if _, err := clientSess.Open(secretbox.Box{Nonce: raw.Nonce, Tag: raw.Tag, Ciphertext: raw.Ciphertext}, tamperedAAD); err == nil {
+		t.Fatal("tampered sender header authenticated")
+	}
+	validAAD := frame.AAD(raw.Type, raw.Timestamp, raw.Sender, len(raw.Ciphertext))
+	plain, err := clientSess.Open(secretbox.Box{Nonce: raw.Nonce, Tag: raw.Tag, Ciphertext: raw.Ciphertext}, validAAD)
+	if err != nil || string(plain) != "hello pq" || raw.Sender != "alice" {
+		t.Fatalf("unexpected open result: sender=%q plain=%q err=%v", raw.Sender, plain, err)
 	}
 }
 
@@ -126,7 +145,12 @@ func TestNickListWriteDeadlineEvictsNonReadingPeer(t *testing.T) {
 		server.handleConnection(serverSide)
 		close(done)
 	}()
-	if err := sendEncrypted(clientSide, nil, &key, MessageJoin, "silent", []byte(Magic), time.Now()); err != nil {
+	clientSess, err := pqsession.ClientHandshake(clientSide, &key, pqDomain)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer clientSess.Zero()
+	if _, err := sendEncrypted(clientSide, nil, clientSess, MessageJoin, "silent", []byte(Magic), time.Now()); err != nil {
 		t.Fatal(err)
 	}
 	select {

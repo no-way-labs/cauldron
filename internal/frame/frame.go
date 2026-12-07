@@ -13,7 +13,7 @@ import (
 
 const (
 	MaxSenderLen  = 32
-	MaxPayloadLen = 65536
+	MaxPayloadLen = 4 << 20 // 4 MiB to accommodate ML-DSA-87 rosters and artifacts
 	HeaderLen     = 1 + 8 + 1 + 4 + secretbox.NonceSize + secretbox.TagSize
 )
 
@@ -34,6 +34,18 @@ type Frame struct {
 
 // TypeValidator lets each app reject bytes outside its own message enum.
 type TypeValidator func(byte) bool
+
+// AAD returns the canonical associated data binding the frame's unencrypted
+// envelope fields (type, timestamp, sender, and payload length) into AEAD.
+func AAD(messageType byte, timestamp uint64, sender string, payloadLen int) []byte {
+	aad := make([]byte, 0, 1+8+1+len(sender)+4)
+	aad = append(aad, messageType)
+	aad = binary.BigEndian.AppendUint64(aad, timestamp)
+	aad = append(aad, byte(len(sender)))
+	aad = append(aad, sender...)
+	aad = binary.BigEndian.AppendUint32(aad, uint32(payloadLen))
+	return aad
+}
 
 func Write(w io.Writer, value Frame, valid TypeValidator) error {
 	if valid != nil && !valid(value.Type) {
